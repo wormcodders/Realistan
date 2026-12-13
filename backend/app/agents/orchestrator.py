@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from app.providers.registry import ProviderRegistry
 from app.providers.mock_providers import MockLLMProvider
