@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: realistan-studio
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: RENDER
+        value: "true"
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DATABASE_MODE
+        value: "supabase"
+      - key: SUPABASE_DB_URL
+        sync: false
+      - key: MEDIA_STORAGE_MODE
+        value: "catbox"
+      - key: CATBOX_USERHASH
+        sync: false
+      - key: SETTINGS_ADMIN_KEY
+        sync: false

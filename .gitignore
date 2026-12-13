@@ -1,0 +1,35 @@
+# Environment files (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+backend/.env
+
+# Local databases & runtime storage/media (includes API keys, tokens, runtime_settings.json)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+backend/storage/
+backend/temp/
+runtime_settings.json
+
+# Installation directories (Python virtualenvs & Node dependencies)
+venv/
+.venv/
+env/
+backend/venv/
+backend/.venv/
+node_modules/
+frontend/node_modules/
+
+# Build outputs & caches
+dist/
+frontend/dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS metadata
+.DS_Store
+Thumbs.db
