@@ -1,11 +1,13 @@
+import asyncio
 import hashlib
 import logging
 import mimetypes
 import os
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import Iterable, List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -15,6 +17,12 @@ from app.core.config import settings
 logger = logging.getLogger("MediaStorageService")
 
 MAX_CATBOX_BYTES = 200 * 1024 * 1024  # 200 MB limit on Catbox.moe
+DEFAULT_HTTP_HEADERS: Dict[str, str] = {
+    "User-Agent": "RealistanStudio/1.0",
+    "Accept": "*/*",
+}
+RETRYABLE_STATUS_CODES: Set[int] = {429, 500, 502, 503, 504}
+HTTP_MAX_ATTEMPTS = 3
 
 
 class MediaStorageConfigurationError(ValueError):
@@ -87,6 +95,81 @@ class MediaStorageService:
         return cls.get_url_cache_dir() / f"{digest}{ext}"
 
     @classmethod
+    def _http_headers(cls) -> Dict[str, str]:
+        """Returns explicit non-default headers so Catbox CDN does not drop python-httpx requests."""
+        return dict(DEFAULT_HTTP_HEADERS)
+
+    @classmethod
+    def _http_timeout(cls, total_seconds: float = 180.0) -> httpx.Timeout:
+        return httpx.Timeout(total_seconds, connect=15.0)
+
+    @classmethod
+    def _is_retryable_exc(cls, exc: Exception) -> bool:
+        if isinstance(exc, httpx.RequestError):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in RETRYABLE_STATUS_CODES
+        return False
+
+    @classmethod
+    def _should_retry(cls, attempt: int, exc: Optional[Exception] = None, status_code: Optional[int] = None) -> bool:
+        if attempt >= HTTP_MAX_ATTEMPTS:
+            return False
+        if status_code is not None and status_code in RETRYABLE_STATUS_CODES:
+            return True
+        return exc is not None and cls._is_retryable_exc(exc)
+
+    @classmethod
+    async def _run_async_with_retries(cls, op, *, label: str):
+        for attempt in range(1, HTTP_MAX_ATTEMPTS + 1):
+            try:
+                result = await op()
+                status_code = result.status_code if isinstance(result, httpx.Response) else None
+                if cls._should_retry(attempt, status_code=status_code):
+                    logger.warning(
+                        f"{label} returned HTTP {status_code} (attempt {attempt}/{HTTP_MAX_ATTEMPTS}); retrying."
+                    )
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                return result
+            except Exception as e:
+                if cls._should_retry(attempt, exc=e):
+                    logger.warning(f"{label} attempt {attempt}/{HTTP_MAX_ATTEMPTS} failed: {e}; retrying.")
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                raise
+
+    @classmethod
+    def _run_sync_with_retries(cls, op, *, label: str):
+        for attempt in range(1, HTTP_MAX_ATTEMPTS + 1):
+            try:
+                return op()
+            except Exception as e:
+                if cls._should_retry(attempt, exc=e):
+                    logger.warning(f"{label} attempt {attempt}/{HTTP_MAX_ATTEMPTS} failed: {e}; retrying.")
+                    time.sleep(0.5 * attempt)
+                    continue
+                raise
+
+    @classmethod
+    def _resolve_cached_asset(
+        cls,
+        path_or_url: Optional[str],
+        suffix: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str], Optional[Path]]:
+        """Resolves local paths and URL cache hits; returns (resolved_path, remote_url, cache_path)."""
+        val = (path_or_url or "").strip()
+        if not val:
+            return None, None, None
+        if not cls.is_remote_url(val):
+            return (val if os.path.exists(val) else None), None, None
+
+        cache_path = cls.cache_path_for_url(val, suffix=suffix)
+        if cache_path.exists() and cache_path.stat().st_size > 0:
+            return str(cache_path), None, None
+        return None, val, cache_path
+
+    @classmethod
     def asset_exists(cls, path_or_url: Optional[str]) -> bool:
         if not path_or_url:
             return False
@@ -114,14 +197,21 @@ class MediaStorageService:
             )
 
         mime_type = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
-        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-            with open(src, "rb") as fh:
-                response = await client.post(
-                    settings.CATBOX_API_URL,
-                    data={"reqtype": "fileupload", "userhash": resolved_hash},
-                    files={"fileToUpload": (src.name, fh, mime_type)},
-                )
 
+        async def _post_file():
+            async with httpx.AsyncClient(
+                timeout=cls._http_timeout(180.0),
+                follow_redirects=True,
+                headers=cls._http_headers(),
+            ) as client:
+                with open(src, "rb") as fh:
+                    return await client.post(
+                        settings.CATBOX_API_URL,
+                        data={"reqtype": "fileupload", "userhash": resolved_hash},
+                        files={"fileToUpload": (src.name, fh, mime_type)},
+                    )
+
+        response = await cls._run_async_with_retries(_post_file, label="Catbox upload")
         if response.status_code != 200:
             raise RuntimeError(
                 f"Catbox.moe upload failed (HTTP {response.status_code}): {response.text[:300]}"
@@ -170,9 +260,13 @@ class MediaStorageService:
             )
             return []
 
-        try:
-            async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
-                response = await client.post(
+        async def _post_delete():
+            async with httpx.AsyncClient(
+                timeout=cls._http_timeout(60.0),
+                follow_redirects=True,
+                headers=cls._http_headers(),
+            ) as client:
+                return await client.post(
                     settings.CATBOX_API_URL,
                     data={
                         "reqtype": "deletefiles",
@@ -180,6 +274,9 @@ class MediaStorageService:
                         "files": " ".join(filenames),
                     },
                 )
+
+        try:
+            response = await cls._run_async_with_retries(_post_delete, label="Catbox deletefiles")
             body = response.text.strip()
             if response.status_code != 200 or body.lower().startswith(("error", "invalid", "failed")):
                 logger.warning(
@@ -269,33 +366,34 @@ class MediaStorageService:
         suffix: Optional[str] = None,
     ) -> Optional[str]:
         """Resolves a local path or downloads and caches a remote URL to disk."""
-        if not path_or_url:
-            return None
-        val = path_or_url.strip()
-        if not val:
-            return None
+        resolved, val, cache_path = cls._resolve_cached_asset(path_or_url, suffix=suffix)
+        if resolved or not val or not cache_path:
+            return resolved
 
-        if not cls.is_remote_url(val):
-            return val if os.path.exists(val) else None
+        async def _download_once() -> str:
+            tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                async with httpx.AsyncClient(
+                    timeout=cls._http_timeout(180.0),
+                    follow_redirects=True,
+                    headers=cls._http_headers(),
+                ) as client:
+                    async with client.stream("GET", val) as resp:
+                        resp.raise_for_status()
+                        with open(tmp_path, "wb") as out:
+                            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                                out.write(chunk)
+                os.replace(tmp_path, cache_path)
+                return str(cache_path)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
-        cache_path = cls.cache_path_for_url(val, suffix=suffix)
-        if cache_path.exists() and cache_path.stat().st_size > 0:
-            return str(cache_path)
-
-        tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
         try:
-            async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-                async with client.stream("GET", val) as resp:
-                    resp.raise_for_status()
-                    with open(tmp_path, "wb") as out:
-                        async for chunk in resp.aiter_bytes(chunk_size=65536):
-                            out.write(chunk)
-            os.replace(tmp_path, cache_path)
-            return str(cache_path)
+            return await cls._run_async_with_retries(_download_once, label=f"Download {val}")
         except Exception as e:
             logger.error(f"Failed downloading remote asset {val}: {e}")
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
             raise
 
     @classmethod
@@ -305,33 +403,34 @@ class MediaStorageService:
         suffix: Optional[str] = None,
     ) -> Optional[str]:
         """Synchronous variant for Pillow / FFmpeg / Gradio helpers."""
-        if not path_or_url:
-            return None
-        val = path_or_url.strip()
-        if not val:
-            return None
+        resolved, val, cache_path = cls._resolve_cached_asset(path_or_url, suffix=suffix)
+        if resolved or not val or not cache_path:
+            return resolved
 
-        if not cls.is_remote_url(val):
-            return val if os.path.exists(val) else None
+        def _download_once() -> str:
+            tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with httpx.Client(
+                    timeout=cls._http_timeout(180.0),
+                    follow_redirects=True,
+                    headers=cls._http_headers(),
+                ) as client:
+                    with client.stream("GET", val) as resp:
+                        resp.raise_for_status()
+                        with open(tmp_path, "wb") as out:
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                out.write(chunk)
+                os.replace(tmp_path, cache_path)
+                return str(cache_path)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
-        cache_path = cls.cache_path_for_url(val, suffix=suffix)
-        if cache_path.exists() and cache_path.stat().st_size > 0:
-            return str(cache_path)
-
-        tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
         try:
-            with httpx.Client(timeout=180.0, follow_redirects=True) as client:
-                with client.stream("GET", val) as resp:
-                    resp.raise_for_status()
-                    with open(tmp_path, "wb") as out:
-                        for chunk in resp.iter_bytes(chunk_size=65536):
-                            out.write(chunk)
-            os.replace(tmp_path, cache_path)
-            return str(cache_path)
+            return cls._run_sync_with_retries(_download_once, label=f"Sync download {val}")
         except Exception as e:
             logger.error(f"Failed downloading remote asset synchronously {val}: {e}")
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
             raise
 
     @classmethod
