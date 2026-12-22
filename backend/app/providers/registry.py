@@ -94,6 +94,7 @@ class ProviderRegistry:
                     provider_only=params.get("provider_only"),
                     site_url=params.get("site_url"),
                     site_name=params.get("site_name"),
+                    request_word_timestamps=params.get("request_word_timestamps"),
                 )
             logger.info(f"Active TTS Provider set to: {module.name} ({ptype})")
 

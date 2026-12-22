@@ -1,9 +1,23 @@
+export interface GlobalCharacter {
+  id: string;
+  name: string;
+  default_tag: string;
+  gender?: string;
+  voice_id?: string;
+  description: string;
+  reference_image_url?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
 export interface Character {
   id: string;
   episode_id: string;
+  global_character_id?: string | null;
   name: string;
   tag: string;
   gender?: string;
+  voice_id?: string;
   description: string;
   reference_image_url?: string;
   voice_sample_audio_url?: string;
@@ -20,14 +34,38 @@ export interface SceneAIHistoryEntry {
   timestamp?: string;
 }
 
+export interface WordTiming {
+  index: number;
+  text: string;
+  start_sec: number;
+  end_sec: number;
+}
+
 export interface AudioTurnTiming {
   turn_index: number;
   slot: number;
   bubble_type: 'speech' | 'thought' | 'narration';
   text: string;
+  raw_text?: string;
   start_sec: number;
   end_sec: number;
   duration_sec: number;
+  lead_expr_sec?: number;
+  tail_expr_sec?: number;
+  timing_version?: number;
+  timing_source?: 'openrouter_words' | 'acoustic_dp' | string;
+  word_timings?: WordTiming[];
+}
+
+export type SfxPlacementMode = 'before' | 'after' | 'between' | 'at_time';
+
+export interface SfxTimingConfig {
+  mode: SfxPlacementMode;
+  after_turn_index?: number;
+  offset_sec?: number;
+  insert_pause?: boolean;
+  gap_sec?: number;
+  volume?: number;
 }
 
 export interface Scene {
@@ -42,6 +80,8 @@ export interface Scene {
   image_prompt: string;
   raw_image_url?: string;
   image_url?: string;
+  previous_raw_image_url?: string;
+  previous_image_url?: string;
   image_approved: boolean;
   bubble_positions?: Array<{
     bubble_idx?: number;
@@ -58,10 +98,14 @@ export interface Scene {
   audio_url?: string;
   audio_duration: number;
   audio_turn_timings?: AudioTurnTiming[];
+  previous_audio_url?: string;
+  previous_audio_duration?: number;
+  previous_audio_turn_timings?: AudioTurnTiming[];
   audio_approved: boolean;
   sfx_prompt?: string;
   sfx_duration: number;
   sfx_audio_url?: string;
+  sfx_timing?: SfxTimingConfig | null;
   sfx_approved: boolean;
   clip_url?: string;
   clip_approved: boolean;
@@ -75,12 +119,34 @@ export interface SceneModifyResponse {
   truncated_count: number;
 }
 
+export interface ScenePlanItem {
+  scene_number: number;
+  beat: string;
+  location_anchor?: string;
+  visual_shot?: string;
+  pace_action?: 'kept' | 'split' | 'merged' | 'created' | string;
+  source_scene_numbers?: number[];
+  pace_reason?: string;
+  dialogue_slice?: string;
+  sfx_prompt?: string | null;
+  sfx_timing?: SfxTimingConfig | null;
+}
+
+export interface OptimizationSummary {
+  original_scene_count: number;
+  optimized_scene_count: number;
+  split_count: number;
+  merged_count: number;
+  notes: string[];
+}
+
 export interface Episode {
   id: string;
   title?: string;
   cover_image_url?: string;
   premise?: string;
   narrator_voice?: string;
+  narrator_voice_id?: string;
   aspect_ratio: string;
   current_step: 'CAST_SETUP' | 'OUTLINE_REVIEW' | 'SCRIPT_REVIEW' | 'MEDIA_REVIEW' | 'CLIPS_REVIEW' | 'COMPLETED';
   outline_data?: {
@@ -90,6 +156,8 @@ export interface Episode {
     synopsis?: string;
     characters_used?: Array<{ name: string; tag: string; role_in_episode: string }>;
     narrative_beats?: string[];
+    scene_plans?: ScenePlanItem[];
+    optimization_summary?: OptimizationSummary;
   };
   characters: Character[];
   scenes: Scene[];
@@ -154,13 +222,14 @@ export interface StorageSettingsStatus {
   local_database_url: string;
   has_supabase_url: boolean;
   masked_supabase_url: string;
-  media_storage_mode: 'local' | 'catbox';
+  media_storage_mode: 'local' | 'local_catbox' | 'catbox';
   has_catbox_userhash: boolean;
   masked_catbox_userhash: string;
   catbox_ready: boolean;
   on_render: boolean;
   requires_admin_key: boolean;
   runtime_updates_allowed: boolean;
+  local_mirror_urls?: Record<string, string>;
 }
 
 export interface DatabaseTestResult {
@@ -181,6 +250,7 @@ export interface DatabaseMigrateResult {
   target: string;
   counts: {
     episodes: number;
+    global_characters?: number;
     characters: number;
     scenes: number;
     provider_modules: number;
@@ -196,4 +266,21 @@ export interface AuthStatus {
   auth_required: boolean;
   password_configured: boolean;
   on_render: boolean;
+}
+
+export interface FishVoiceOption {
+  voice_id: string;
+  title: string;
+  languages: string[];
+  tags: string[];
+  curated: boolean;
+}
+
+export interface VideoAccelStatus {
+  mode: string;
+  backend: 'nvenc' | 'cpu' | string;
+  encoder: string;
+  gpu_name?: string;
+  label: string;
+  recommended_concurrency: number;
 }

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Film, CheckCircle2, RefreshCw, ArrowRight, Play, Eye, ZoomIn, ZoomOut, Camera, Video, MessageSquare, Sparkles, Volume2 } from 'lucide-react';
-import { Episode, Scene } from '../types';
+import { Film, CheckCircle2, RefreshCw, ArrowRight, ZoomIn, ZoomOut, Camera, Video, MessageSquare, Sparkles, Volume2, Focus, Zap } from 'lucide-react';
+import { Episode, Scene, VideoAccelStatus } from '../types';
 import { api } from '../api/client';
+import { formatSfxPlacementBadge } from '../utils/sfxTimeline';
 
 interface ClipsStudioViewProps {
   episode: Episode;
@@ -18,18 +19,30 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
   const [renderingSceneId, setRenderingSceneId] = useState<string | null>(null);
   const [batchRendering, setBatchRendering] = useState(false);
   const [isFinishing, setIsFinishing] = useState(false);
-  const [motionStyle, setMotionStyle] = useState<'push_in' | 'pull_out' | 'static'>('push_in');
+  const [motionStyle, setMotionStyle] = useState<'speaker_focus' | 'push_in' | 'pull_out' | 'static'>('speaker_focus');
   const [animateDialogue, setAnimateDialogue] = useState<boolean>(true);
-  const [sfxPosition, setSfxPosition] = useState<'before' | 'after'>('before');
+  const [videoAccel, setVideoAccel] = useState<VideoAccelStatus | null>(null);
 
   useEffect(() => {
     setScenes(episode.scenes || []);
   }, [episode.scenes]);
 
+  useEffect(() => {
+    let cancelled = false;
+    api.getVideoAccelStatus()
+      .then((info) => {
+        if (!cancelled) setVideoAccel(info);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleRenderClip = async (sceneId: string) => {
     try {
       setRenderingSceneId(sceneId);
-      const res = await api.renderSceneClip(sceneId, motionStyle, animateDialogue, sfxPosition);
+      const res = await api.renderSceneClip(sceneId, motionStyle, animateDialogue);
       setScenes(prev => prev.map(s => s.id === sceneId ? { ...s, clip_url: res.clip_url, clip_approved: true } : s));
       onRefresh();
     } catch (err) {
@@ -42,7 +55,7 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
   const handleBatchRender = async () => {
     try {
       setBatchRendering(true);
-      await api.batchRenderClips(episode.id, motionStyle, animateDialogue, sfxPosition);
+      await api.batchRenderClips(episode.id, motionStyle, animateDialogue);
       onRefresh();
     } catch (err) {
       console.error(err);
@@ -92,9 +105,24 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
       {/* Top Banner */}
       <div className="bg-[#121826] border border-slate-800 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Film className="w-5 h-5 text-cyan-400" />
             <h2 className="text-base font-bold text-white">Checkpoint 4: 9:16 Scene Clips Assembly</h2>
+            {videoAccel && (
+              <span
+                title={`Encoder: ${videoAccel.encoder} · Batch concurrency: ${videoAccel.recommended_concurrency}x`}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-semibold border ${
+                  videoAccel.backend === 'nvenc'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                <Zap className="w-3 h-3" />
+                <span>
+                  {videoAccel.label} · {videoAccel.recommended_concurrency}x Parallel
+                </span>
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-400">
             Each scene is rendered via FFmpeg with subtle cinematic motion, 1-by-1 sequential dialogue bubbles synced to TTS turns, and mixed audio.
@@ -107,7 +135,20 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
                 <Video className="w-3.5 h-3.5 text-cyan-400" />
                 Camera Style:
               </span>
-              <div className="flex items-center bg-slate-900/90 p-0.5 rounded-xl border border-slate-800">
+              <div className="flex items-center bg-slate-900/90 p-0.5 rounded-xl border border-slate-800 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setMotionStyle('speaker_focus')}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                    motionStyle === 'speaker_focus'
+                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-xs'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Slowly zooms toward each speaking character while their dialogue types, then instantly resets to normal between turns"
+                >
+                  <Focus className="w-3.5 h-3.5" />
+                  <span>Speaker Focus</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setMotionStyle('push_in')}
@@ -187,36 +228,10 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
+              <span className="text-[11px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25 px-2.5 py-1 rounded-xl flex items-center gap-1.5">
                 <Volume2 className="w-3.5 h-3.5 text-amber-400" />
-                SFX Timing (1.5s Gap):
+                SFX Placement: Per-scene (Checkpoint 3)
               </span>
-              <div className="flex items-center bg-slate-900/90 p-0.5 rounded-xl border border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setSfxPosition('before')}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
-                    sfxPosition === 'before'
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-xs'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Play Sound Effect first, pause 1.5s, then begin dialogue"
-                >
-                  <span>SFX → Dialogue</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSfxPosition('after')}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
-                    sfxPosition === 'after'
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-xs'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Speak dialogue first, pause 1.5s, then play Sound Effect"
-                >
-                  <span>Dialogue → SFX</span>
-                </button>
-              </div>
             </div>
           </div>
         </div>
@@ -225,10 +240,14 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
           <button
             onClick={handleBatchRender}
             disabled={batchRendering}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${batchRendering ? 'animate-spin' : ''}`} />
-            <span>Render All Clips</span>
+            <span>
+              {batchRendering
+                ? `Rendering All (${videoAccel?.backend === 'nvenc' ? 'GPU Parallel' : 'Parallel'})...`
+                : 'Render All Clips'}
+            </span>
           </button>
 
           <button
@@ -298,7 +317,19 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
               )}
             </div>
 
-            {/* Dialogue snippet */}
+            {/* SFX & Dialogue snippet */}
+            <div className="flex items-center justify-between gap-2 text-[10px] font-mono px-2 py-1 rounded-lg bg-slate-900/80 border border-slate-800/80">
+              <span className="flex items-center gap-1 text-amber-300 truncate">
+                <Volume2 className="w-3 h-3 shrink-0 text-amber-400" />
+                {formatSfxPlacementBadge(scene, episode.characters || [])}
+              </span>
+              {scene.sfx_prompt && (
+                <span className="text-slate-500 truncate max-w-[110px]" title={scene.sfx_prompt}>
+                  "{scene.sfx_prompt}"
+                </span>
+              )}
+            </div>
+
             <div className="text-[11px] text-slate-300 font-mono line-clamp-2 bg-slate-900/60 p-2 rounded-lg border border-slate-800">
               {scene.dialogue && scene.dialogue.trim() ? scene.dialogue : 'Silent Visual Opening (no speech bubbles)'}
             </div>
@@ -313,7 +344,7 @@ export const ClipsStudioView: React.FC<ClipsStudioViewProps> = ({
               <span>
                 {scene.clip_url ? "Re-Render Scene Clip" : "Render 9:16 Scene Clip"}
                 <span className="opacity-70 text-[10px] ml-1 font-mono">
-                  ({motionStyle === 'push_in' ? 'Zoom In' : motionStyle === 'pull_out' ? 'Zoom Out' : 'Static'} · {animateDialogue ? 'Live Text' : 'Static'})
+                  ({motionStyle === 'speaker_focus' ? 'Speaker Focus' : motionStyle === 'push_in' ? 'Zoom In' : motionStyle === 'pull_out' ? 'Zoom Out' : 'Static'} · {animateDialogue ? 'Live Text' : 'Static'})
                 </span>
               </span>
             </button>

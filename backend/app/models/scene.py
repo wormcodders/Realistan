@@ -21,22 +21,28 @@ class Scene(Base):
     image_prompt = Column(Text, nullable=False)
     negative_prompt = Column(Text, default="animated, cartoon, anime, 3d render, illustration, drawing, painting, bad quality")
     
-    # Image asset
+    # Image asset (retains current + 1 previous backup generation per scene)
     raw_image_url = Column(String(512), nullable=True)  # Clean image without burned bubbles
     image_url = Column(String(512), nullable=True)
+    previous_raw_image_url = Column(String(512), nullable=True)
+    previous_image_url = Column(String(512), nullable=True)
     image_approved = Column(Boolean, default=False)
     bubble_positions = Column(JSON, nullable=True)  # List of {slot: int, x_pct: float, y_pct: float}
     
-    # Vocal asset (OpenRouter Fish Audio S3 Pro)
+    # Vocal asset (OpenRouter Fish Audio S3 Pro; retains current + 1 previous backup take per scene)
     audio_url = Column(String(512), nullable=True)
     audio_duration = Column(Float, default=0.0)
     audio_turn_timings = Column(JSON, nullable=True)  # Per-turn {turn_index, slot, bubble_type, text, start_sec, end_sec, duration_sec}
+    previous_audio_url = Column(String(512), nullable=True)
+    previous_audio_duration = Column(Float, nullable=True)
+    previous_audio_turn_timings = Column(JSON, nullable=True)
     audio_approved = Column(Boolean, default=False)
     
     # Sound effect asset (Stable Audio 3)
     sfx_prompt = Column(String(255), nullable=True)
     sfx_duration = Column(Float, default=3.0)  # Agent-specified duration (s)
     sfx_audio_url = Column(String(512), nullable=True)
+    sfx_timing = Column(JSON, nullable=True)  # Placement config: {mode, after_turn_index, offset_sec, insert_pause, gap_sec, volume}
     sfx_approved = Column(Boolean, default=False)
     
     # Video clip asset (FFmpeg merged 9:16 portrait MP4)

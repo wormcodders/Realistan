@@ -1,10 +1,12 @@
 import React from 'react';
-import { Film, KeyRound, ArrowLeft, Boxes, Settings, LogOut } from 'lucide-react';
+import { Film, KeyRound, ArrowLeft, Boxes, Settings, LogOut, Users } from 'lucide-react';
 import { TokenStatus, StorageSettingsStatus } from '../types';
 
 interface HeaderProps {
   tokenStatuses: TokenStatus[];
   storageStatus: StorageSettingsStatus | null;
+  globalCastCount?: number;
+  onOpenGlobalCast: () => void;
   onOpenTokenManager: () => void;
   onOpenModuleManager: () => void;
   onOpenStorageSettings: () => void;
@@ -17,6 +19,8 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   tokenStatuses,
   storageStatus,
+  globalCastCount = 0,
+  onOpenGlobalCast,
   onOpenTokenManager,
   onOpenModuleManager,
   onOpenStorageSettings,
@@ -29,7 +33,10 @@ export const Header: React.FC<HeaderProps> = ({
   const totalCount = tokenStatuses.length;
   const allExhausted = totalCount > 0 && exhaustedCount === totalCount;
   const needsCatboxHash = Boolean(
-    storageStatus && storageStatus.media_storage_mode === 'catbox' && !storageStatus.catbox_ready
+    storageStatus &&
+      (storageStatus.media_storage_mode === 'catbox' ||
+        storageStatus.media_storage_mode === 'local_catbox') &&
+      !storageStatus.catbox_ready
   );
 
   return (
@@ -80,13 +87,26 @@ export const Header: React.FC<HeaderProps> = ({
             <span>
               {storageStatus
                 ? `${storageStatus.database_mode === 'supabase' ? 'Supabase' : 'Local DB'}${
-                    storageStatus.media_storage_mode === 'catbox' ? ' + Catbox' : ''
+                    storageStatus.media_storage_mode === 'local_catbox'
+                      ? ' + Mirror Sync'
+                      : storageStatus.media_storage_mode === 'catbox'
+                        ? ' + Catbox'
+                        : ''
                   }`
                 : 'Settings'}
             </span>
             {needsCatboxHash && (
               <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
             )}
+          </button>
+
+          <button
+            onClick={onOpenGlobalCast}
+            title="Manage studio-wide reusable characters"
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-cyan-500/40 bg-slate-800/80 hover:bg-slate-750 text-slate-200 hover:text-white text-xs font-medium transition shadow-sm"
+          >
+            <Users className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Global Cast ({globalCastCount})</span>
           </button>
 
           <button

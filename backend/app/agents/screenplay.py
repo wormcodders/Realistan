@@ -9,6 +9,7 @@ from app.providers.mock_providers import MockLLMProvider
 from app.models.character import Character
 from app.core.audio_tags import extract_sfx_and_clean_dialogue
 from app.core.json_utils import extract_json_from_llm
+from app.core.scene_pacing import extract_raw_scenes_from_payload, smart_pace_raw_scenes
 from app.core.dialogue_processor import (
     clean_dialogue_display_text,
     normalize_dialogue_slots,
@@ -52,7 +53,7 @@ CORE PRODUCTION RULES:
      * When a character has an internal thought (thinking to themselves): use '[thought]' or '[thinking]' tag (e.g. 'S0: [thought] [whisper] If they find this ledger, our plan is completely ruined.'). This automatically renders an authentic scalloped cloud thought bubble with trailing circles instead of an out-loud speech bubble, and produces an intimate inner-voice vocal delivery!
    - PUT MOOD, EMOTIONS & VOCAL EXPRESSIONS INSIDE SQUARE BRACKETS [...], NEVER PARENTHESES OR PHYSICAL ACTIONS:
      - Voice synthesizers (OpenRouter Fish Audio S3 Pro) deliver lifelike natural acting from square-bracket tags [...], NOT physical actions!
-     - MULTIPLE INLINE TAGS ANYWHERE IN THE SENTENCE (NO START-ONLY RESTRICTION): Place emotions, mood shifts, and vocal expressions inside [...] wherever they naturally belong within the full sentence (beginning, middle between clauses, or end)—there is NO requirement to put tags only at the start of a sentence!
+     - MULTIPLE INLINE TAGS ANYWHERE IN THE SENTENCE (NO START-ONLY RESTRICTION): Place emotions, mood shifts, and vocal expressions inside [...] wherever they naturally belong within the full sentence (beginning, middle between clauses, or end)—there is NO requirement to put tags only at the start of a sentence! Always put each tag in its own brackets separated by spaces (e.g. [surprised] [happy], NEVER [surprised, happy]).
      - Embed expressive moods, emotions, and paralanguage expressions naturally inline inside [...] wherever tone shifts or expression occurs:
        * Moods & Emotions: [happy], [sad], [angry], [excited], [excitement], [calm], [nervous], [confident], [surprised], [scared], [worried], [tense], [urgent], [disappointed], [relieved], [somber], [hesitant], [frustrated], [amused], [playful], [cheerful], [welcoming], [affectionately], [tenderly], [warmly], [nostalgic], [proud], [concerned], [hopeful], [wistful], [smiling]
        * Vocal Expressions: [giggle], [whisper], [shouting], [sighs], [gasps], [pause], [chuckles], [laughs], [clears throat], [gulps], [cries], [sobbing], [trembling], [panting]
@@ -117,7 +118,7 @@ CORE PRODUCTION RULES:
    - Each project character has a PERMANENT speaker slot (S0, S1, S2, S3) mapped to their voice gender/persona.
    - Never swap slot numbers. List every turn in exact chronological order with its speaker's assigned slot.
    - Use '[thought]' or '[thinking]' whenever a turn is an internal monologue (rendered sequentially as a thought cloud when that turn plays).
-   - ALWAYS embed rich moods, emotions & vocal expressions inside square brackets [...], never parentheses (...) and never physical actions. Place MULTIPLE [...] tags anywhere within the full sentence (beginning, middle between clauses, or end) whenever mood, tone, or vocal delivery shifts—NOT forced only at the beginning of a sentence:
+   - ALWAYS embed rich moods, emotions & vocal expressions inside square brackets [...], never parentheses (...) and never physical actions. Place MULTIPLE [...] tags anywhere within the full sentence (beginning, middle between clauses, or end) whenever mood, tone, or vocal delivery shifts—NOT forced only at the beginning of a sentence, and ALWAYS place each tag in its own brackets separated by spaces (e.g. [surprised] [happy], NEVER [surprised, happy]):
      * Moods & Emotions: [happy], [sad], [angry], [excited], [excitement], [calm], [nervous], [confident], [surprised], [scared], [worried], [tense], [urgent], [disappointed], [relieved], [somber], [hesitant], [frustrated], [amused], [playful], [cheerful], [welcoming], [affectionately], [tenderly], [warmly], [nostalgic], [proud], [concerned], [hopeful], [wistful], [smiling]
      * Expressions: [giggle], [whisper], [shouting], [sighs], [gasps], [pause], [chuckles], [laughs], [clears throat], [gulps], [cries], [sobbing], [trembling], [panting]
      * Examples: 'S0: Hi Sister.. [excitement] long time.. [giggle] I missed [warmly] talking like this!' or 'S1: Hold on... [hesitant] are you sure [nervous] nobody followed you? [whisper] Wait here.' or 'S0: [thought] That smile feels warm, [worried] yet something [hesitant] feels unspoken.'
@@ -429,10 +430,22 @@ Only return valid JSON."""
                     char_desc_list.append(f"{match_char.name}: {match_char.description}")
                 else:
                     char_desc_list.append(name)
-            subject_phrase = ", ".join(char_desc_list) if char_desc_list else (primary_setting or "establishing atmospheric view")
-            bg_phrase = f" set in {primary_setting}," if primary_setting and char_desc_list else ""
+            loc_anchor = str(
+                raw_scene.get("location_anchor")
+                or raw_scene.get("location")
+                or raw_scene.get("setting")
+                or ""
+            ).strip()
+            visual_shot = str(raw_scene.get("visual_shot") or raw_scene.get("action") or "").strip()
+            if loc_anchor and primary_setting and loc_anchor.lower() not in primary_setting.lower():
+                effective_bg = f"{loc_anchor}, part of {primary_setting}"
+            else:
+                effective_bg = loc_anchor or primary_setting
+            subject_phrase = ", ".join(char_desc_list) if char_desc_list else (effective_bg or "establishing atmospheric view")
+            action_phrase = f" {visual_shot}." if visual_shot else ""
+            bg_phrase = f" set in {effective_bg}," if effective_bg and char_desc_list else ""
             image_prompt = (
-                f"Cinematic 35mm film photograph of {subject_phrase},{bg_phrase} "
+                f"Cinematic 35mm film photograph of {subject_phrase},{bg_phrase}{action_phrase} "
                 "9:16 portrait composition, raw photo, realistic skin texture, volumetric lighting, "
                 "deep depth of field, sharp background details, hyperrealistic, 8k, strictly not animated"
             )
@@ -444,6 +457,8 @@ Only return valid JSON."""
             common_background=None,
         )
 
+        sfx_timing = raw_scene.get("sfx_timing") if (sfx_prompt and isinstance(raw_scene.get("sfx_timing"), dict)) else None
+
         return {
             "scene_number": scene_number,
             "scene_heading": scene_heading,
@@ -453,7 +468,8 @@ Only return valid JSON."""
             "dialogue": final_dialogue,
             "image_prompt": enriched_image_prompt,
             "sfx_prompt": sfx_prompt,
-            "sfx_duration": sfx_duration
+            "sfx_duration": sfx_duration,
+            "sfx_timing": sfx_timing,
         }
 
     @classmethod
@@ -480,10 +496,63 @@ Only return valid JSON."""
         if not next_beat and isinstance(beats, list) and scene_number < len(beats):
             next_beat = str(beats[scene_number])
 
-        injected_item = cls._extract_injected_item_for_scene(outline_dict.get("injected_data"), scene_number)
+        scene_plans = outline_dict.get("scene_plans")
+        scene_plan: Optional[Dict[str, Any]] = None
+        if isinstance(scene_plans, list) and 0 <= (scene_number - 1) < len(scene_plans):
+            cand_plan = scene_plans[scene_number - 1]
+            if isinstance(cand_plan, dict):
+                scene_plan = cand_plan
+
+        has_allocated_injected = False
         injected_section = ""
-        if injected_item is not None:
-            injected_section = f"""
+        plan_dialogue_slice = str(scene_plan.get("dialogue_slice") or "").strip() if scene_plan else ""
+        plan_visual_shot = str(scene_plan.get("visual_shot") or "").strip() if scene_plan else ""
+        plan_location = str(scene_plan.get("location_anchor") or "").strip() if scene_plan else ""
+        plan_sfx = scene_plan.get("sfx_prompt") if scene_plan else None
+        plan_sfx_timing = scene_plan.get("sfx_timing") if (scene_plan and isinstance(scene_plan.get("sfx_timing"), dict)) else None
+
+        if scene_plan:
+            shot_notes = []
+            if plan_location:
+                shot_notes.append(f"- Location Anchor: {plan_location}")
+            if plan_visual_shot:
+                shot_notes.append(f"- Camera Framing & Blocking: {plan_visual_shot}")
+            if scene_plan.get("pace_reason"):
+                shot_notes.append(f"- Pacing Rationale ({scene_plan.get('pace_action', 'kept')}): {scene_plan.get('pace_reason')}")
+            if shot_notes:
+                injected_section += "\nVISUAL SHOT PLAN FOR THIS SLIDE:\n" + "\n".join(shot_notes) + "\n"
+
+            if plan_dialogue_slice:
+                has_allocated_injected = True
+                injected_section += f"""
+USER INJECTED MATERIAL FOR THIS SLIDE (PRESERVE PROVIDED DIALOGUE VERBATIM):
+{plan_dialogue_slice}
+"""
+            elif outline_dict.get("injected_data") is not None:
+                pace_action = scene_plan.get("pace_action", "kept")
+                src_nums = scene_plan.get("source_scene_numbers") or [scene_number]
+                extracted_items = [
+                    cls._extract_injected_item_for_scene(outline_dict.get("injected_data"), int(sn))
+                    for sn in src_nums
+                ]
+                extracted_items = [item for item in extracted_items if item is not None]
+                if extracted_items:
+                    has_allocated_injected = True
+                    payload_view = extracted_items[0] if len(extracted_items) == 1 else extracted_items
+                    scope_note = (
+                        " (Write ONLY the sub-portion matching THIS slide's VISUAL SHOT PLAN above)"
+                        if pace_action == "split"
+                        else " (Merge all lines chronologically in order)" if pace_action == "merged" else ""
+                    )
+                    injected_section += f"""
+USER INJECTED MATERIAL FOR THIS SLIDE (PRESERVE PROVIDED DIALOGUE VERBATIM{scope_note}):
+{json.dumps(payload_view, indent=2) if isinstance(payload_view, (dict, list)) else str(payload_view)}
+"""
+        else:
+            injected_item = cls._extract_injected_item_for_scene(outline_dict.get("injected_data"), scene_number)
+            if injected_item is not None:
+                has_allocated_injected = True
+                injected_section = f"""
 USER INJECTED MATERIAL FOR THIS SLIDE (PRESERVE PROVIDED DIALOGUE VERBATIM):
 {json.dumps(injected_item, indent=2) if isinstance(injected_item, (dict, list)) else str(injected_item)}
 """
@@ -554,7 +623,7 @@ Generate ONLY Slide {scene_number} as a single valid JSON object matching the sc
                 continue
 
             best_processed = processed
-            if injected_item is None and previous_scenes:
+            if not has_allocated_injected and previous_scenes:
                 is_fatal_clone, repeated_lines = cls._detect_dialogue_repetition(
                     processed.get("dialogue", ""),
                     previous_scenes,
@@ -585,6 +654,12 @@ Generate ONLY Slide {scene_number} as a single valid JSON object matching the sc
                         raise RuntimeError(
                             f"LLM kept repeating earlier slide dialogue on Slide {scene_number}: {repeated_lines[:2]}"
                         )
+
+            if plan_sfx and not processed.get("sfx_prompt"):
+                processed["sfx_prompt"] = plan_sfx
+                processed["sfx_duration"] = processed.get("sfx_duration") or 2.5
+            if processed.get("sfx_prompt") and plan_sfx_timing and not processed.get("sfx_timing"):
+                processed["sfx_timing"] = plan_sfx_timing
 
             return processed
 
@@ -714,59 +789,36 @@ Rewrite/refine ONLY Slide {scene_number} to satisfy the MODIFICATION INSTRUCTION
         cls,
         data: Any,
         characters: List[Character],
-        default_premise: Optional[str] = ""
+        default_premise: Optional[str] = "",
+        smart_pace: bool = True,
     ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Intelligently parses ANY partial user JSON script and synthesizes all missing production details:
-        - If dialogue is a list of lines, combines them.
+        - When `smart_pace=True`, runs visual shot splitting (1 -> N on location/doorway changes) and
+          static same-background merging (N -> 1 on unchanging dialogue exchanges), preserving SFX timing.
         - If speaker tags are missing, auto-binds to project characters (S0, S1, etc.).
-        - If image prompts are missing, generates photorealistic 9:16 portrait prompts with character expressions and common background.
-        - If scene headings/beats are missing, structures them into numbered scenes.
+        - If image prompts are missing, generates photorealistic 9:16 portrait prompts with character expressions and dedicated shot framing.
         - Returns (processed_scenes, outline_data).
         """
-        if isinstance(data, str):
-            try:
-                data = json.loads(data)
-            except Exception:
-                data = [{"dialogue": data}]
-
-        # 1. Extract scenes list
-        raw_scenes: List[Any] = []
-        primary_setting = ""
-        title = ""
-        logline = ""
-
-        if isinstance(data, list):
-            has_scene_objs = any(isinstance(item, dict) and ("dialogue" in item or "scenes" in item or "heading" in item or "scene_heading" in item) for item in data)
-            if has_scene_objs:
-                raw_scenes = data
-            else:
-                raw_scenes = [{"dialogue": str(item.get("line", item) if isinstance(item, dict) else item), "speaker": item.get("speaker") if isinstance(item, dict) else None} for item in data]
-        elif isinstance(data, dict):
-            primary_setting = data.get("primary_setting") or data.get("setting") or data.get("background") or ""
-            title = data.get("title") or ""
-            logline = data.get("logline") or ""
-            if "scenes" in data and isinstance(data["scenes"], list):
-                raw_scenes = data["scenes"]
-            elif "dialogues" in data and isinstance(data["dialogues"], list):
-                raw_scenes = [{"dialogue": str(d.get("line", d) if isinstance(d, dict) else d), "speaker": d.get("speaker") if isinstance(d, dict) else None} for d in data["dialogues"]]
-            elif "dialogue" in data:
-                raw_scenes = [{"dialogue": str(data["dialogue"])}]
-            elif "narrative_beats" in data and isinstance(data["narrative_beats"], list):
-                raw_scenes = [{"scene_heading": str(b), "dialogue": f"S0: [calm] We move forward."} for b in data["narrative_beats"]]
-            else:
-                raw_scenes = [data]
-
-        if not raw_scenes:
-            raw_scenes = [{"dialogue": "S0: [calm] The story begins."}]
+        raw_scenes, meta = extract_raw_scenes_from_payload(data, default_premise=default_premise)
+        primary_setting = meta["primary_setting"]
+        title = meta["title"]
+        logline = meta["logline"]
 
         # Set default primary setting if missing
         if not primary_setting:
             char_names_str = " & ".join([c.name for c in characters]) if characters else "the characters"
             primary_setting = f"A grounded, consistent real-world architectural environment setting establishing the dramatic narrative world for {char_names_str}."
 
+        paced_scenes, scene_plans, opt_summary = smart_pace_raw_scenes(
+            raw_scenes=raw_scenes,
+            characters=characters,
+            primary_setting=primary_setting,
+            smart_pace=smart_pace,
+        )
+
         processed_scenes = []
-        for idx, s in enumerate(raw_scenes, start=1):
+        for idx, s in enumerate(paced_scenes, start=1):
             if not isinstance(s, dict):
                 s = {"dialogue": str(s)}
             processed = cls._postprocess_scene_dict(
@@ -780,6 +832,15 @@ Rewrite/refine ONLY Slide {scene_number} to satisfy the MODIFICATION INSTRUCTION
                 processed["sfx_duration"] = 0.0
             processed_scenes.append(processed)
 
+        for idx, p_scene in enumerate(processed_scenes):
+            if idx < len(scene_plans):
+                scene_plans[idx]["beat"] = p_scene["scene_heading"]
+                scene_plans[idx]["dialogue_slice"] = p_scene["dialogue"]
+                if p_scene.get("sfx_prompt"):
+                    scene_plans[idx]["sfx_prompt"] = p_scene["sfx_prompt"]
+                if p_scene.get("sfx_timing"):
+                    scene_plans[idx]["sfx_timing"] = p_scene["sfx_timing"]
+
         if not title:
             title = f"Episode: {processed_scenes[0]['scene_heading']}" if processed_scenes else "Custom Episode"
         if not logline:
@@ -792,7 +853,9 @@ Rewrite/refine ONLY Slide {scene_number} to satisfy the MODIFICATION INSTRUCTION
             "synopsis": default_premise or logline,
             "characters_used": [{"name": c.name, "tag": c.tag, "role_in_episode": "Lead"} for c in characters],
             "narrative_beats": [s["scene_heading"] for s in processed_scenes],
-            "injected_data": data
+            "scene_plans": scene_plans,
+            "optimization_summary": opt_summary,
+            "injected_data": data,
         }
 
         return processed_scenes, outline_data

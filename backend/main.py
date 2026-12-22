@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -11,8 +12,12 @@ from app.core.auth import is_protected_path, is_request_authenticated
 from app.core.config import ROOT_DIR, is_truthy_env, settings
 from app.core.token_manager import HFTokenManager
 from app.providers.registry import ProviderRegistry
+from app.services.media_storage import MediaStorageService
+from app.services.storage_cleanup import StorageCleanupService
+from app.services.video_engine import VideoEngine
 from app.api.auth import router as auth_router
 from app.api.episodes import router as episodes_router
+from app.api.global_cast import router as global_cast_router
 from app.api.characters import router as characters_router
 from app.api.scenes import router as scenes_router
 from app.api.tokens import router as tokens_router
@@ -26,11 +31,14 @@ FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
 async def lifespan(app: FastAPI):
     # Initialize database tables and columns on startup
     await database.init_db()
+    StorageCleanupService.purge_temp_and_test_artifacts(keep_url_cache=True)
     # Pre-sync tokens, built-in provider modules, and DB-stored app settings on startup
     async with database.AsyncSessionLocal() as session:
         await HFTokenManager.sync_tokens_with_db(session)
         await ProviderRegistry.seed_builtin_modules(session)
         await database.load_persisted_app_settings(session)
+        await MediaStorageService.warm_mirror_index_from_db(session)
+    await asyncio.to_thread(VideoEngine.get_video_accel_info)
     yield
 
 
@@ -77,6 +85,7 @@ app.mount("/sfx_cache", StaticFiles(directory=str(settings.SFX_CACHE_DIR)), name
 # Include API Routers
 app.include_router(auth_router, prefix=settings.API_V1_STR)
 app.include_router(episodes_router, prefix=settings.API_V1_STR)
+app.include_router(global_cast_router, prefix=settings.API_V1_STR)
 app.include_router(characters_router, prefix=settings.API_V1_STR)
 app.include_router(scenes_router, prefix=settings.API_V1_STR)
 app.include_router(tokens_router, prefix=settings.API_V1_STR)
@@ -97,6 +106,7 @@ def health_check():
         "image_provider": settings.IMAGE_PROVIDER,
         "tts_provider": settings.TTS_PROVIDER,
         "sfx_provider": settings.SFX_PROVIDER,
+        "video_accel": VideoEngine.get_video_accel_info(),
     }
 
 

@@ -295,6 +295,41 @@ class MockLLMProvider(BaseLLMProvider):
             instr_m = re.search(r"USER DIRECTION FOR THIS SLIDE:\s*\n(.*?)(?=\n\n|\Z)", user_prompt, re.DOTALL)
             user_instr = instr_m.group(1).strip() if instr_m else ""
             scene_obj = self._build_mock_scene_for_beat(idx, beat, characters, total_beats=total_beats, user_instruction=user_instr)
+
+            # Honor injected/allocated dialogue_slice & visual shot plan if passed
+            inj_m = re.search(
+                r"USER INJECTED MATERIAL FOR THIS SLIDE[^\n]*:\s*\n(.*?)(?=\n\n(?:USER DIRECTION|ANTI-REPETITION)|\Z)",
+                user_prompt,
+                re.DOTALL,
+            )
+            if inj_m and inj_m.group(1).strip():
+                inj_raw = inj_m.group(1).strip()
+                parsed_applied = False
+                if inj_raw.startswith("{") or inj_raw.startswith("[{") or inj_raw.startswith('["'):
+                    try:
+                        parsed_inj = extract_json_from_llm(inj_raw)
+                        if isinstance(parsed_inj, dict) and parsed_inj.get("dialogue"):
+                            scene_obj["dialogue"] = str(parsed_inj["dialogue"])
+                            parsed_applied = True
+                        elif isinstance(parsed_inj, list):
+                            lines = [str(it.get("dialogue", "")) for it in parsed_inj if isinstance(it, dict) and it.get("dialogue")]
+                            if lines:
+                                scene_obj["dialogue"] = "\n".join(lines)
+                                parsed_applied = True
+                    except Exception:
+                        pass
+                if not parsed_applied:
+                    scene_obj["dialogue"] = inj_raw
+
+            shot_m = re.search(r"- Camera Framing & Blocking:\s*(.*)", user_prompt)
+            loc_m = re.search(r"- Location Anchor:\s*(.*)", user_prompt)
+            if shot_m or loc_m:
+                shot_txt = shot_m.group(1).strip() if shot_m else ""
+                loc_txt = loc_m.group(1).strip() if loc_m else ""
+                scene_obj["image_prompt"] = (
+                    f"Cinematic 35mm film photograph framed at {loc_txt or 'scene location'}: {shot_txt or beat}. "
+                    + scene_obj["image_prompt"]
+                )
             return json.dumps(scene_obj) if json_mode else str(scene_obj)
 
         # Check if asked for screenplay scenes first
@@ -317,6 +352,7 @@ class MockLLMProvider(BaseLLMProvider):
             premise = self._extract_premise(user_prompt)
             characters = self._extract_characters(user_prompt)
             title = self._generate_title(premise)
+            smart_pace_on = "SMART VISUAL PACING" in system_prompt or "SMART PACING ON" in user_prompt
 
             chars_used = []
             if characters:
@@ -333,33 +369,96 @@ class MockLLMProvider(BaseLLMProvider):
             lead_name = chars_used[0]["name"]
             sec_name = chars_used[1]["name"] if len(chars_used) > 1 else lead_name
 
+            # When user-injected JSON script is present in prompt, honor real split/merge pacing deterministically
+            if "USER INJECTED SCRIPT / DIALOGUE / PARTIAL STORYLINE JSON:" in user_prompt:
+                from app.core.scene_pacing import extract_raw_scenes_from_payload, smart_pace_raw_scenes
+                part = user_prompt.split("USER INJECTED SCRIPT / DIALOGUE / PARTIAL STORYLINE JSON:", 1)[1]
+                for stop_marker in ("SMART ORCHESTRATION INSTRUCTIONS FOR INJECTED DATA:", "USER PREMISE & STORY REQUIREMENTS:"):
+                    if stop_marker in part:
+                        part = part.split(stop_marker, 1)[0]
+                try:
+                    injected_obj = extract_json_from_llm(part)
+                    raw_scenes, meta = extract_raw_scenes_from_payload(injected_obj, default_premise=premise)
+                    _, plans, summary = smart_pace_raw_scenes(
+                        raw_scenes,
+                        characters=characters,
+                        primary_setting=meta.get("primary_setting", ""),
+                        smart_pace=smart_pace_on,
+                    )
+                    res = {
+                        "title": meta.get("title") or title,
+                        "logline": meta.get("logline") or (premise[:140] + ("." if premise and not premise.endswith(".") else "")),
+                        "primary_setting": meta.get("primary_setting") or f"Grounded real-world environment framing {lead_name} and {sec_name}",
+                        "synopsis": premise,
+                        "characters_used": chars_used,
+                        "narrative_beats": [p["beat"] for p in plans],
+                        "scene_plans": plans,
+                        "optimization_summary": summary,
+                    }
+                    return json.dumps(res) if json_mode else f"Title: {res['title']}\nLogline: {res['logline']}"
+                except Exception:
+                    pass
+
             target_scenes = 5
-            match = re.search(r"Generate exactly (\d+) distinct narrative", user_prompt)
+            match = re.search(r"(?:Generate exactly|Use ~)\s*(\d+)\s*(?:distinct narrative|scene\(s\))", user_prompt)
             if match:
                 target_scenes = max(1, int(match.group(1)))
 
             beats = []
+            scene_plans = []
             silent_opening_premise = any(
                 k in premise.lower()
                 for k in ("opening scene", "opening narration", "no dialogue", "silent opening", "visual opening", "without dialogue")
             )
+            split_premise = smart_pace_on and bool(
+                re.search(r"\b(?:doorbell|door\s*bell|opens?\s+(?:the\s+)?door|walks?\s+(?:over\s+)?to)\b", premise, re.IGNORECASE)
+            )
             for i in range(1, target_scenes + 1):
                 if i == 1:
                     if silent_opening_premise:
-                        beats.append(f"Scene 1: Opening Narration (no dialogue) - Sets up the current situation and premise of {premise[:60]}, closing on a transition hook into Scene 2.")
+                        beat_txt = f"Scene 1: Opening Narration (no dialogue) - Sets up the current situation and premise of {premise[:60]}, closing on a transition hook into Scene 2."
+                    elif split_premise:
+                        beat_txt = f"Scene 1: Living Room Sofa Conversation - {lead_name} and {sec_name} talk on the sofa until the doorbell chimes."
                     else:
-                        beats.append(f"Scene 1: Inciting Hook - {lead_name} discovers the first sign of trouble regarding {premise[:70]}.")
+                        beat_txt = f"Scene 1: Inciting Hook - {lead_name} discovers the first sign of trouble regarding {premise[:70]}."
+                elif split_premise and i == 2:
+                    beat_txt = f"Scene 2: Front Doorway Cut - {sec_name} walks over and opens the front door to investigate."
                 elif i == target_scenes:
-                    beats.append(f"Scene {i}: Critical Climax - A tense confrontation and revelation forces a decisive turning point.")
+                    beat_txt = f"Scene {i}: Critical Climax - A tense confrontation and revelation forces a decisive turning point."
                 else:
-                    beats.append(f"Scene {i}: Escalation & Discovery - {sec_name} and {lead_name} uncover an unexpected obstacle as stakes escalate.")
+                    beat_txt = f"Scene {i}: Escalation & Discovery - {sec_name} and {lead_name} uncover an unexpected obstacle as stakes escalate."
+                beats.append(beat_txt)
+                scene_plans.append({
+                    "scene_number": i,
+                    "beat": beat_txt,
+                    "location_anchor": "Apartment Front Doorway" if (split_premise and i == 2) else ("Living Room Sofa" if (split_premise and i == 1) else f"Scene {i} Setting"),
+                    "visual_shot": f"Single photorealistic 9:16 composition matching {beat_txt}",
+                    "pace_action": "split" if (split_premise and i in (1, 2)) else "kept",
+                    "source_scene_numbers": [1] if (split_premise and i in (1, 2)) else [i],
+                    "pace_reason": (
+                        "Split sofa conversation and doorway entrance into separate camera shots."
+                        if (split_premise and i in (1, 2))
+                        else ""
+                    ),
+                    "dialogue_slice": "",
+                    "sfx_prompt": "sharp apartment doorbell chime ringing" if (split_premise and i == 1) else None,
+                    "sfx_timing": {"mode": "after", "gap_sec": 0.4, "insert_pause": True, "volume": 0.85} if (split_premise and i == 1) else None,
+                })
 
             res = {
                 "title": title,
                 "logline": premise[:140] + ("." if not premise.endswith(".") else ""),
                 "synopsis": premise,
                 "characters_used": chars_used,
-                "narrative_beats": beats
+                "narrative_beats": beats,
+                "scene_plans": scene_plans,
+                "optimization_summary": {
+                    "original_scene_count": target_scenes - 1 if split_premise and target_scenes > 1 else target_scenes,
+                    "optimized_scene_count": len(beats),
+                    "split_count": 1 if split_premise else 0,
+                    "merged_count": 0,
+                    "notes": ["Split sofa conversation and doorway opening into separate visual slides."] if split_premise else [],
+                },
             }
             return json.dumps(res) if json_mode else f"Title: {res['title']}\nLogline: {res['logline']}"
 
@@ -417,14 +516,20 @@ class MockTTSProvider(BaseTTSProvider):
         timings_out: Optional[List[Dict[str, Any]]] = None,
         **kwargs
     ) -> str:
-        from app.core.audio_utils import build_normalized_turn_timings
+        from app.core.audio_utils import build_normalized_turn_timings, estimate_turn_acoustic_profile
         from app.core.dialogue_processor import parse_sequential_dialogue_turns
 
         turns = parse_sequential_dialogue_turns(script, include_narration=True)
         pause_duration = 0.30
         if turns:
             turn_durs = [
-                max(0.9, len(t["clean_text"] or t["tts_text"]) / 14.0)
+                max(
+                    0.9,
+                    estimate_turn_acoustic_profile(
+                        t.get("tts_text") or t.get("raw_line") or "",
+                        t.get("clean_text") or "",
+                    )["weight"] / 14.0,
+                )
                 for t in turns
             ]
             duration = sum(turn_durs) + pause_duration * max(0, len(turn_durs) - 1)
@@ -459,6 +564,7 @@ class MockTTSProvider(BaseTTSProvider):
                     "slot": t["slot"],
                     "bubble_type": t["bubble_type"],
                     "text": t["clean_text"],
+                    "raw_text": t.get("tts_text") or t.get("clean_text") or "",
                 }
                 for t in turns
             ]

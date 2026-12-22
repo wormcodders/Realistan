@@ -1,3 +1,4 @@
+import asyncio
 import shutil
 import uuid
 from pathlib import Path
@@ -24,6 +25,7 @@ from app.agents.orchestrator import OrchestratorAgent
 from app.agents.screenplay import ScreenplayAgent
 from app.services.video_engine import VideoEngine
 from app.services.media_storage import MediaStorageService, MediaStorageConfigurationError
+from app.api.global_cast import delete_assets_if_unreferenced
 from app.api.scenes import _build_scene_model, _collect_scene_media
 
 router = APIRouter(prefix="/episodes", tags=["Episodes"])
@@ -46,6 +48,7 @@ async def create_episode(data: EpisodeCreate, db: AsyncSession = Depends(get_db)
         premise=data.premise or "",
         cover_image_url=data.cover_image_url,
         narrator_voice=(data.narrator_voice or "").strip() or "Man Voice",
+        narrator_voice_id=(data.narrator_voice_id or "").strip(),
         aspect_ratio="9:16",
         current_step="CAST_SETUP"
     )
@@ -75,7 +78,7 @@ async def delete_episode(id: str, db: AsyncSession = Depends(get_db)):
 
     await db.delete(episode)
     await db.commit()
-    await MediaStorageService.delete_assets(assets_to_delete)
+    await delete_assets_if_unreferenced(db, assets_to_delete)
     return {"status": "deleted", "id": id}
 
 
@@ -111,6 +114,8 @@ async def update_episode(id: str, data: EpisodeUpdate, db: AsyncSession = Depend
         episode.cover_image_url = data.cover_image_url
     if data.narrator_voice is not None:
         episode.narrator_voice = data.narrator_voice.strip() or "Man Voice"
+    if data.narrator_voice_id is not None:
+        episode.narrator_voice_id = data.narrator_voice_id.strip()
     if data.current_step is not None:
         episode.current_step = data.current_step
     if data.outline_data is not None:
@@ -173,12 +178,14 @@ async def orchestrate_storyline(id: str, payload: Optional[OrchestrateRequest] =
 
     target_scenes = payload.target_scenes if (payload and payload.target_scenes) else 5
     injected_data = payload.injected_data if payload else None
+    smart_pace = payload.smart_pace if payload is not None else True
 
     outline = await OrchestratorAgent.generate_outline(
         premise=episode.premise or "A dramatic narrative in neo-veridia",
         characters=episode.characters,
         target_scenes=target_scenes,
-        injected_data=injected_data
+        injected_data=injected_data,
+        smart_pace=smart_pace,
     )
 
     episode.outline_data = outline
@@ -201,11 +208,50 @@ async def import_script(id: str, payload: ScriptImportRequest, db: AsyncSession 
     if not episode:
         raise HTTPException(status_code=404, detail="Episode not found")
 
-    scenes_data, outline_data = ScreenplayAgent.smart_ingest_partial_script(
-        data=payload.data,
-        characters=episode.characters,
-        default_premise=episode.premise
-    )
+    if payload.use_ai_pacing:
+        outline_data = await OrchestratorAgent.generate_outline(
+            premise=episode.premise or "Dramatic episode adapted from script",
+            characters=episode.characters,
+            injected_data=payload.data,
+            smart_pace=payload.smart_pace,
+        )
+        plans = outline_data.get("scene_plans") or []
+        primary_setting = outline_data.get("primary_setting", "")
+        has_allocated_dialogue = bool(plans) and all(str(p.get("dialogue_slice") or "").strip() for p in plans)
+        if has_allocated_dialogue:
+            scenes_data = []
+            for idx, plan in enumerate(plans, start=1):
+                raw_scene = {
+                    "scene_number": idx,
+                    "scene_heading": plan.get("beat") or f"Scene {idx}",
+                    "location_anchor": plan.get("location_anchor", ""),
+                    "visual_shot": plan.get("visual_shot", ""),
+                    "dialogue": plan.get("dialogue_slice", ""),
+                    "sfx_prompt": plan.get("sfx_prompt"),
+                    "sfx_timing": plan.get("sfx_timing"),
+                }
+                processed = ScreenplayAgent._postprocess_scene_dict(
+                    raw_scene,
+                    characters=episode.characters,
+                    primary_setting=primary_setting,
+                    default_scene_number=idx,
+                    default_heading_prefix="Dramatic Moment",
+                )
+                if processed["sfx_duration"] is None:
+                    processed["sfx_duration"] = 0.0
+                scenes_data.append(processed)
+        else:
+            scenes_data = await ScreenplayAgent.generate_screenplay(
+                outline_data=outline_data,
+                characters=episode.characters,
+            )
+    else:
+        scenes_data, outline_data = ScreenplayAgent.smart_ingest_partial_script(
+            data=payload.data,
+            characters=episode.characters,
+            default_premise=episode.premise,
+            smart_pace=payload.smart_pace,
+        )
 
     old_assets: List[Optional[str]] = []
     for old_scene in episode.scenes:
@@ -303,10 +349,11 @@ async def render_final_episode(id: str, db: AsyncSession = Depends(get_db)):
     if not clip_paths:
         raise HTTPException(status_code=400, detail="No rendered scene clips available to concatenate")
 
-    master_path = VideoEngine.concatenate_episode(
+    master_path = await asyncio.to_thread(
+        VideoEngine.concatenate_episode,
         clip_paths=clip_paths,
         cover_image_path=episode.cover_image_url,
-        episode_title=episode.title or "Episode"
+        episode_title=episode.title or "Episode",
     )
 
     try:

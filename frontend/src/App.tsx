@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Episode, TokenStatus, ProviderModule, StorageSettingsStatus, AuthStatus } from './types';
+import { Episode, GlobalCharacter, TokenStatus, ProviderModule, StorageSettingsStatus, AuthStatus } from './types';
 import { api } from './api/client';
 import { Header } from './components/Header';
 import { EpisodeDashboard } from './components/EpisodeDashboard';
@@ -7,16 +7,19 @@ import { EpisodeStudio } from './components/EpisodeStudio';
 import { TokenManagerModal } from './components/TokenManagerModal';
 import { ModuleManagerModal } from './components/ModuleManagerModal';
 import { StorageSettingsModal } from './components/StorageSettingsModal';
+import { GlobalCastModal } from './components/GlobalCastModal';
 import { LoginPage } from './components/LoginPage';
 
 export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
+  const [globalCast, setGlobalCast] = useState<GlobalCharacter[]>([]);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
   const [tokenStatuses, setTokenStatuses] = useState<TokenStatus[]>([]);
   const [modules, setModules] = useState<ProviderModule[]>([]);
   const [storageStatus, setStorageStatus] = useState<StorageSettingsStatus | null>(null);
+  const [showGlobalCastModal, setShowGlobalCastModal] = useState(false);
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [showModuleModal, setShowModuleModal] = useState(false);
   const [showStorageModal, setShowStorageModal] = useState(false);
@@ -24,13 +27,15 @@ export function App() {
 
   const fetchData = useCallback(async () => {
     try {
-      const [eps, tokens, mods, storage] = await Promise.all([
+      const [eps, gCast, tokens, mods, storage] = await Promise.all([
         api.listEpisodes(),
+        api.listGlobalCast(),
         api.getTokenStatus(),
         api.listModules(),
         api.getStorageSettings(),
       ]);
       setEpisodes(eps);
+      setGlobalCast(gCast);
       setTokenStatuses(tokens);
       setModules(mods);
       setStorageStatus(storage);
@@ -138,6 +143,8 @@ export function App() {
       <Header
         tokenStatuses={tokenStatuses}
         storageStatus={storageStatus}
+        globalCastCount={globalCast.length}
+        onOpenGlobalCast={() => setShowGlobalCastModal(true)}
         onOpenTokenManager={handleOpenTokenManager}
         onOpenModuleManager={() => setShowModuleModal(true)}
         onOpenStorageSettings={() => setShowStorageModal(true)}
@@ -155,6 +162,8 @@ export function App() {
         ) : activeEpisode ? (
           <EpisodeStudio
             episode={activeEpisode}
+            globalCast={globalCast}
+            onOpenGlobalCast={() => setShowGlobalCastModal(true)}
             onRefresh={fetchData}
             onBackToDashboard={() => setActiveEpisodeId(null)}
             onOpenModuleManager={() => setShowModuleModal(true)}
@@ -167,6 +176,16 @@ export function App() {
           />
         )}
       </div>
+
+      <GlobalCastModal
+        isOpen={showGlobalCastModal}
+        onClose={() => setShowGlobalCastModal(false)}
+        globalCast={globalCast}
+        onRefresh={fetchData}
+        activeEpisodeId={activeEpisode?.id}
+        activeEpisodeTitle={activeEpisode?.title}
+        episodeCharacters={activeEpisode?.characters}
+      />
 
       <TokenManagerModal
         isOpen={showTokenModal}

@@ -2,7 +2,8 @@ import hmac
 import os
 from typing import Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi.responses import FileResponse, RedirectResponse
 
 from app.core import database
 from app.core.config import (
@@ -21,6 +22,8 @@ from app.schemas.all_schemas import (
 )
 from app.services.db_migration import migrate_database
 from app.services.media_storage import MediaStorageConfigurationError, MediaStorageService
+from app.services.storage_cleanup import StorageCleanupService
+from app.services.video_engine import VideoEngine
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
@@ -42,7 +45,14 @@ def _require_admin_if_configured(
 def _build_status() -> StorageSettingsStatusResponse:
     active_url = settings.get_active_database_url()
     has_hash = bool((settings.CATBOX_USERHASH or "").strip())
-    media_mode = "catbox" if settings.MEDIA_STORAGE_MODE == "catbox" else "local"
+    raw_media = (settings.MEDIA_STORAGE_MODE or "local").strip().lower()
+    media_mode = raw_media if raw_media in {"local", "local_catbox", "catbox"} else "local"
+    on_render = is_truthy_env(os.environ.get("RENDER"))
+    mirror_urls = (
+        MediaStorageService.get_local_mirror_url_map()
+        if (media_mode in {"local", "local_catbox"} and not on_render)
+        else {}
+    )
     return StorageSettingsStatusResponse(
         database_mode=settings.get_effective_database_mode(),  # type: ignore[arg-type]
         configured_database_mode="supabase" if settings.DATABASE_MODE == "supabase" else "local",
@@ -54,16 +64,59 @@ def _build_status() -> StorageSettingsStatusResponse:
         media_storage_mode=media_mode,  # type: ignore[arg-type]
         has_catbox_userhash=has_hash,
         masked_catbox_userhash=mask_secret(settings.CATBOX_USERHASH),
-        catbox_ready=(media_mode != "catbox") or has_hash,
-        on_render=is_truthy_env(os.environ.get("RENDER")),
+        catbox_ready=(media_mode == "local") or has_hash,
+        on_render=on_render,
         requires_admin_key=bool((settings.SETTINGS_ADMIN_KEY or "").strip()),
         runtime_updates_allowed=settings.ALLOW_RUNTIME_SETTINGS_UPDATE,
+        local_mirror_urls=mirror_urls,
     )
+
+
+@router.get("/local-media")
+async def resolve_local_or_remote_media(url: str = Query(...)):
+    """
+    When local/local_catbox mode is active, serves mirrored local files straight from
+    disk with HTTP range support; falls back to Catbox redirect in cloud-only mode or
+    if a local copy is not present.
+    """
+    target = (url or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="Missing url parameter")
+    if MediaStorageService.prefers_local_storage() and not is_truthy_env(os.environ.get("RENDER")):
+        local_path = MediaStorageService.get_mirrored_local_path(target)
+        if not local_path and MediaStorageService.is_remote_url(target):
+            try:
+                from app.models.media_mirror import MediaMirror
+
+                async with database.AsyncSessionLocal() as session:
+                    row = await session.get(MediaMirror, target)
+                if row and row.local_path and os.path.exists(row.local_path):
+                    MediaStorageService.record_mirror_mapping(target, row.local_path)
+                    local_path = row.local_path
+            except Exception:
+                pass
+        if local_path and os.path.exists(local_path):
+            return FileResponse(local_path)
+    if MediaStorageService.is_remote_url(target):
+        return RedirectResponse(url=target, status_code=307)
+    raise HTTPException(status_code=404, detail="Local media asset not found.")
+
+
+@router.get("/video-accel")
+async def get_video_acceleration_status():
+    """Returns active GPU/CPU video rendering acceleration backend for Checkpoint 4 & 5."""
+    return VideoEngine.get_video_accel_info()
 
 
 @router.get("/storage", response_model=StorageSettingsStatusResponse)
 async def get_storage_settings():
     """Returns current database mode and Catbox.moe media storage status with masked credentials."""
+    if MediaStorageService.prefers_local_storage() and not MediaStorageService.get_local_mirror_url_map():
+        try:
+            async with database.AsyncSessionLocal() as session:
+                await MediaStorageService.warm_mirror_index_from_db(session)
+        except Exception:
+            pass
     return _build_status()
 
 
@@ -122,8 +175,9 @@ async def update_storage_settings(
         if "****" not in candidate_url:
             target_supa_url = candidate_url
 
+    cur_media = (settings.MEDIA_STORAGE_MODE or "local").strip().lower()
     target_media_mode = payload.media_storage_mode or (
-        "catbox" if settings.MEDIA_STORAGE_MODE == "catbox" else "local"
+        cur_media if cur_media in {"local", "local_catbox", "catbox"} else "local"
     )
     target_userhash = (settings.CATBOX_USERHASH or "").strip()
     if payload.clear_catbox_userhash:
@@ -131,10 +185,10 @@ async def update_storage_settings(
     elif payload.catbox_userhash is not None and payload.catbox_userhash.strip():
         target_userhash = payload.catbox_userhash.strip()
 
-    if target_media_mode == "catbox" and not target_userhash:
+    if target_media_mode in {"catbox", "local_catbox"} and not target_userhash:
         raise HTTPException(
             status_code=400,
-            detail="CATBOX_USERHASH is mandatory when Catbox.moe media storage is enabled.",
+            detail="CATBOX_USERHASH is mandatory when Catbox.moe media storage or mirror sync is enabled.",
         )
 
     if target_db_mode == "supabase":
@@ -248,3 +302,48 @@ async def migrate_database_endpoint(
 
     result["active_status"] = _build_status().model_dump()
     return result
+
+
+@router.post("/cleanup-storage")
+async def cleanup_storage_endpoint(
+    include_local_sqlite_refs: bool = True,
+    clear_temp: bool = True,
+    x_settings_admin_key: Optional[str] = Header(default=None, alias="X-Settings-Admin-Key"),
+):
+    """
+    Purges stale dev/test clutter, temp files, duplicate same-kind SFX files, and
+    unreferenced assets outside each scene's retained current + 1 previous versions.
+    """
+    _require_admin_if_configured(x_settings_admin_key)
+    async with database.AsyncSessionLocal() as session:
+        return await StorageCleanupService.purge_unreferenced_storage(
+            session,
+            include_local_sqlite_refs=include_local_sqlite_refs,
+            clear_temp=clear_temp,
+        )
+
+
+@router.post("/sync-catbox")
+async def sync_catbox_endpoint(
+    payload: Optional[CatboxTestRequest] = None,
+    x_settings_admin_key: Optional[str] = Header(default=None, alias="X-Settings-Admin-Key"),
+):
+    """
+    Uploads all remaining local media files in active DB (current + 1 previous backup,
+    covers, portraits, clips, and cached SFX) to Catbox.moe while keeping local files
+    on disk and rewriting DB URLs so the Render cloud app stays mirrored in sync.
+    """
+    _require_admin_if_configured(x_settings_admin_key, payload.admin_key if payload else None)
+    resolved_hash = (
+        (payload.catbox_userhash or "").strip() if payload and payload.catbox_userhash else ""
+    ) or (settings.CATBOX_USERHASH or "").strip()
+    try:
+        async with database.AsyncSessionLocal() as session:
+            return await StorageCleanupService.sync_local_media_to_catbox(
+                session,
+                userhash=resolved_hash,
+            )
+    except MediaStorageConfigurationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Catbox sync failed: {e}")

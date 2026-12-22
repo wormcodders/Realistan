@@ -12,6 +12,7 @@ from app.core.dialogue_processor import (
     clean_dialogue_display_text,
     parse_sequential_dialogue_turns,
 )
+from app.core.text_shaper import ShapedTextRenderer
 from app.services.media_storage import MediaStorageService
 
 logger = logging.getLogger("BubbleRenderer")
@@ -70,16 +71,16 @@ def get_font(size: int, bold: bool = False, italic: bool = False) -> ImageFont.I
                 pass
     return ImageFont.load_default()
 
-def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, draw: ImageDraw.ImageDraw) -> List[str]:
-    """Wraps text so no line exceeds max_width in pixels."""
+def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, draw: ImageDraw.ImageDraw, font_size: Optional[int] = None) -> List[str]:
+    """Wraps text using HarfBuzz-shaped pixel widths so no line exceeds max_width."""
     words = text.split()
     lines = []
     current_line = []
-    
+    eff_size = int(font_size or getattr(font, "size", 56) or 56)
+
     for word in words:
         test_line = " ".join(current_line + [word])
-        bbox = draw.textbbox((0, 0), test_line, font=font)
-        w = bbox[2] - bbox[0]
+        w, _ = ShapedTextRenderer.measure_text(test_line, eff_size, bold=True)
         if w <= max_width:
             current_line.append(word)
         else:
@@ -348,15 +349,15 @@ class BubbleRenderer:
         font: ImageFont.ImageFont,
         draw: ImageDraw.ImageDraw,
         line_spacing: int,
+        font_size: Optional[int] = None,
     ):
-        ascent, descent = font.getmetrics()
-        metric_h = ascent + descent
+        eff_size = int(font_size or getattr(font, "size", 56) or 56)
+        _, _, metric_h = ShapedTextRenderer.get_line_metrics(eff_size, bold=True)
         max_line_w = 0
         line_heights: List[int] = []
         for line in wrapped:
-            l_bbox = draw.textbbox((0, 0), line, font=font)
-            line_w = l_bbox[2] - l_bbox[0]
-            line_h = max(metric_h, l_bbox[3] - min(0, l_bbox[1]))
+            line_w, measured_h = ShapedTextRenderer.measure_text(line, eff_size, bold=True)
+            line_h = max(metric_h, measured_h)
             max_line_w = max(max_line_w, line_w)
             line_heights.append(line_h)
         total_h = sum(line_heights) + line_spacing * max(0, len(wrapped) - 1)
@@ -444,6 +445,50 @@ class BubbleRenderer:
         outline_pts = [p1, tip, p2]
         shadow_poly = [p1, tip, p2]
         return fill_poly, outline_pts, shadow_poly
+
+    @staticmethod
+    def compute_speaker_focus_point(layout: Optional[Dict[str, Any]]) -> tuple[float, float]:
+        """Estimates normalized (fx, fy) character focus coordinates from a bubble's box and tail direction."""
+        if not layout:
+            return 0.5, 0.42
+        cw = float(layout.get("canvas_width") or 1080.0)
+        ch = float(layout.get("canvas_height") or 1920.0)
+        bx = float(layout.get("box_x") or 0.0)
+        by = float(layout.get("box_y") or 0.0)
+        bw = float(layout.get("bubble_w") or 200.0)
+        bh = float(layout.get("bubble_h") or 100.0)
+        tail_dir = str(layout.get("tail_dir") or "bottom-center").lower()
+
+        cx = (bx + bw * 0.5) / cw
+        cy = (by + bh * 0.5) / ch
+        left_x = (bx + min(64.0, bw * 0.25)) / cw
+        right_x = (bx + bw - min(64.0, bw * 0.25)) / cw
+        top_y = (by / ch) - 0.16
+        bot_y = ((by + bh) / ch) + 0.16
+
+        if tail_dir == "bottom-left":
+            fx, fy = left_x, bot_y
+        elif tail_dir == "bottom-right":
+            fx, fy = right_x, bot_y
+        elif tail_dir == "bottom-center":
+            fx, fy = cx, bot_y
+        elif tail_dir == "top-left":
+            fx, fy = left_x, top_y
+        elif tail_dir == "top-right":
+            fx, fy = right_x, top_y
+        elif tail_dir == "top-center":
+            fx, fy = cx, top_y
+        elif tail_dir == "left":
+            fx, fy = (bx / cw) - 0.16, cy
+        elif tail_dir == "right":
+            fx, fy = ((bx + bw) / cw) + 0.16, cy
+        else:
+            fx, fy = cx, bot_y
+
+        return (
+            round(max(0.12, min(0.88, fx)), 3),
+            round(max(0.18, min(0.82, fy)), 3),
+        )
 
     @classmethod
     def clean_speech_bubble_text(cls, text: str) -> str:
@@ -601,15 +646,15 @@ class BubbleRenderer:
                 )
             else:
                 max_text_w = int(width * 0.72) - (padding_x * 2)
-            wrapped = wrap_text(b["text"], b_font, max_text_w, draw)
-            _, test_text_h, _ = cls._measure_wrapped_lines(wrapped, b_font, draw, line_spacing)
+            wrapped = wrap_text(b["text"], b_font, max_text_w, draw, font_size=b_font_size)
+            _, test_text_h, _ = cls._measure_wrapped_lines(wrapped, b_font, draw, line_spacing, font_size=b_font_size)
             if test_text_h + (padding_y * 2) <= int(height * 0.42):
                 break
             b_font_size -= int(4 * scale)
 
         b_font = get_font(b_font_size, bold=True, italic=False)
-        wrapped = wrap_text(b["text"], b_font, max_text_w, draw)
-        max_line_w, text_h, line_heights = cls._measure_wrapped_lines(wrapped, b_font, draw, line_spacing)
+        wrapped = wrap_text(b["text"], b_font, max_text_w, draw, font_size=b_font_size)
+        max_line_w, text_h, line_heights = cls._measure_wrapped_lines(wrapped, b_font, draw, line_spacing, font_size=b_font_size)
 
         bubble_w = max(max_line_w + (padding_x * 2), target_bubble_w)
         bubble_h = text_h + (padding_y * 2) + int(4 * scale)
@@ -772,13 +817,16 @@ class BubbleRenderer:
         }
 
         if draw_text:
-            text_color = b["palette"].get("text", (0, 0, 0, 255))
+            text_color = tuple(b["palette"].get("text", (0, 0, 0, 255)))
             for lp in line_positions:
-                draw.text(
-                    (lp["x"], lp["y"]),
+                ShapedTextRenderer.draw_text(
+                    overlay,
+                    (int(lp["x"]), int(lp["y"])),
                     lp["text"],
-                    fill=text_color,
-                    font=b_font,
+                    font_size=b_font_size,
+                    color=text_color,  # type: ignore[arg-type]
+                    bold=True,
+                    italic=False,
                 )
 
         return layout_item, new_prev_bottom

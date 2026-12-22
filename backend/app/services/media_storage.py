@@ -1,18 +1,20 @@
+import json
 import asyncio
 import hashlib
 import logging
 import mimetypes
 import os
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import httpx
 
-from app.core.config import settings
+from app.core.config import is_truthy_env, settings
 
 logger = logging.getLogger("MediaStorageService")
 
@@ -31,9 +33,216 @@ class MediaStorageConfigurationError(ValueError):
 
 class MediaStorageService:
     """
-    Handles local disk and Catbox.moe cloud persistence (upload + remote delete)
-    alongside transparent local URL caching for FFmpeg, Pillow, and Gradio.
+    Handles local disk, lockstep Local + Catbox.moe Mirror sync, and Catbox-only cloud
+    persistence (upload + remote delete) alongside transparent local lookup for FFmpeg & Pillow.
     """
+
+    _mirror_lock = threading.Lock()
+
+    @classmethod
+    def is_catbox_enabled(cls, mode: Optional[str] = None) -> bool:
+        m = (mode if mode is not None else settings.MEDIA_STORAGE_MODE or "local").strip().lower()
+        return m in {"catbox", "local_catbox"}
+
+    @classmethod
+    def prefers_local_storage(cls, mode: Optional[str] = None) -> bool:
+        """
+        True when running Local Only ('local') or Local + Catbox Mirror ('local_catbox').
+        In both modes, files load directly from local disk for fast processing and UI playback;
+        only 'catbox' (Catbox Cloud Only) loads assets exclusively from Catbox.
+        """
+        if is_truthy_env(os.environ.get("RENDER")):
+            return False
+        m = (mode if mode is not None else settings.MEDIA_STORAGE_MODE or "local").strip().lower()
+        return m in {"local", "local_catbox"}
+
+    @classmethod
+    def to_public_local_url(cls, local_path: Optional[str]) -> Optional[str]:
+        val = (local_path or "").strip()
+        if not val or cls.is_remote_url(val):
+            return None
+        try:
+            p = Path(val).resolve()
+            if not p.exists() or not p.is_file():
+                return None
+            media_root = settings.MEDIA_DIR.resolve()
+            if media_root in p.parents:
+                rel = p.relative_to(media_root).as_posix()
+                return f"/media/{rel}"
+            sfx_root = settings.SFX_CACHE_DIR.resolve()
+            if sfx_root in p.parents:
+                rel = p.relative_to(sfx_root).as_posix()
+                return f"/sfx_cache/{rel}"
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def get_local_mirror_url_map(cls) -> Dict[str, str]:
+        """Returns {remote_catbox_url: '/media/...' | '/sfx_cache/...'} when local storage is preferred."""
+        if not cls.prefers_local_storage():
+            return {}
+        out: Dict[str, str] = {}
+        with cls._mirror_lock:
+            idx = cls._load_mirror_index()
+        for remote_url, local_path in idx.items():
+            pub = cls.to_public_local_url(local_path)
+            if pub:
+                out[remote_url] = pub
+        return out
+
+    @classmethod
+    async def warm_mirror_index_from_db(cls, session: Any) -> int:
+        """Populates local media_mirror_cache.json from MediaMirror rows whose local file exists."""
+        try:
+            from sqlalchemy import select
+            from app.models.media_mirror import MediaMirror
+
+            rows = (await session.execute(select(MediaMirror))).scalars().all()
+            added = 0
+            with cls._mirror_lock:
+                idx = cls._load_mirror_index()
+                changed = False
+                for row in rows:
+                    if row.remote_url and row.local_path and os.path.exists(row.local_path):
+                        if idx.get(row.remote_url) != row.local_path:
+                            idx[row.remote_url] = row.local_path
+                            changed = True
+                            added += 1
+                if changed:
+                    cls._save_mirror_index(idx)
+            return added
+        except Exception as e:
+            logger.debug(f"Could not warm local mirror index from DB: {e}")
+            return 0
+
+    @classmethod
+    def _get_mirror_index_path(cls) -> Path:
+        settings.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        return settings.STORAGE_DIR / "media_mirror_cache.json"
+
+    @classmethod
+    def _load_mirror_index(cls) -> Dict[str, str]:
+        path = cls._get_mirror_index_path()
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _save_mirror_index(cls, mapping: Dict[str, str]) -> None:
+        path = cls._get_mirror_index_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(mapping, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"Failed saving media mirror cache index: {e}")
+
+    @classmethod
+    def record_mirror_mapping(cls, remote_url: str, local_path: str) -> None:
+        r_url = (remote_url or "").strip()
+        l_path = (local_path or "").strip()
+        if not r_url or not l_path or not cls.is_remote_url(r_url):
+            return
+        with cls._mirror_lock:
+            idx = cls._load_mirror_index()
+            idx[r_url] = l_path
+            cls._save_mirror_index(idx)
+
+    @classmethod
+    def get_mirrored_local_path(cls, remote_url: Optional[str]) -> Optional[str]:
+        r_url = (remote_url or "").strip()
+        if not r_url or not cls.is_remote_url(r_url):
+            return None
+        with cls._mirror_lock:
+            idx = cls._load_mirror_index()
+            cand = idx.get(r_url)
+        if cand and os.path.exists(cand) and os.path.isfile(cand):
+            return cand
+        return None
+
+    @classmethod
+    def pop_mirrored_local_paths(cls, remote_urls: Iterable[str]) -> List[str]:
+        removed_paths: List[str] = []
+        with cls._mirror_lock:
+            idx = cls._load_mirror_index()
+            changed = False
+            for r_url in remote_urls:
+                if r_url in idx:
+                    lp = idx.pop(r_url)
+                    if lp:
+                        removed_paths.append(lp)
+                    changed = True
+            if changed:
+                cls._save_mirror_index(idx)
+        return removed_paths
+
+    @classmethod
+    def prune_mirror_index(cls, active_remote_urls: Set[str]) -> int:
+        with cls._mirror_lock:
+            idx = cls._load_mirror_index()
+            pruned = {
+                k: v
+                for k, v in idx.items()
+                if k in active_remote_urls and v and os.path.exists(v)
+            }
+            removed = len(idx) - len(pruned)
+            if removed > 0:
+                cls._save_mirror_index(pruned)
+            return removed
+
+    @classmethod
+    async def _record_mirror_db_entry(cls, remote_url: str, local_path: str, session: Optional[Any] = None) -> None:
+        if not remote_url or not local_path:
+            return
+        try:
+            from app.core.database import AsyncSessionLocal, utc_now
+            from app.models.media_mirror import MediaMirror
+
+            async def _upsert(s: Any) -> None:
+                await s.merge(
+                    MediaMirror(
+                        remote_url=remote_url,
+                        local_path=local_path,
+                        updated_at=utc_now(),
+                    )
+                )
+
+            if session is not None:
+                await _upsert(session)
+            else:
+                async with AsyncSessionLocal() as new_s:
+                    await _upsert(new_s)
+                    await new_s.commit()
+        except Exception as e:
+            logger.debug(f"Could not write MediaMirror DB row ({remote_url}): {e}")
+
+    @classmethod
+    async def _delete_mirror_db_entries(cls, remote_urls: List[str]) -> List[str]:
+        if not remote_urls:
+            return []
+        found_local_paths: List[str] = []
+        try:
+            from sqlalchemy import select
+            from app.core.database import AsyncSessionLocal
+            from app.models.media_mirror import MediaMirror
+
+            async with AsyncSessionLocal() as s:
+                rows = (
+                    await s.execute(select(MediaMirror).where(MediaMirror.remote_url.in_(remote_urls)))
+                ).scalars().all()
+                for row in rows:
+                    if row.local_path:
+                        found_local_paths.append(row.local_path)
+                    await s.delete(row)
+                if rows:
+                    await s.commit()
+        except Exception as e:
+            logger.debug(f"Could not prune MediaMirror DB rows: {e}")
+        return found_local_paths
 
     @classmethod
     def get_url_cache_dir(cls) -> Path:
@@ -80,7 +289,7 @@ class MediaStorageService:
     @classmethod
     def validate_active_storage_config(cls) -> None:
         """Fail fast before running AI generation or FFmpeg if Catbox mode lacks userhash."""
-        if settings.MEDIA_STORAGE_MODE == "catbox":
+        if cls.is_catbox_enabled():
             cls.require_catbox_userhash()
 
     @classmethod
@@ -157,12 +366,21 @@ class MediaStorageService:
         path_or_url: Optional[str],
         suffix: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[str], Optional[Path]]:
-        """Resolves local paths and URL cache hits; returns (resolved_path, remote_url, cache_path)."""
+        """
+        Resolves assets in mode-appropriate priority:
+        - 'local' / 'local_catbox': resolve directly from local storage / mirror index first.
+        - 'catbox' (Catbox Cloud Only): resolve exclusively via Catbox URL cache / Catbox CDN.
+        """
         val = (path_or_url or "").strip()
         if not val:
             return None, None, None
         if not cls.is_remote_url(val):
             return (val if os.path.exists(val) else None), None, None
+
+        if cls.prefers_local_storage():
+            mirrored = cls.get_mirrored_local_path(val)
+            if mirrored:
+                return mirrored, None, None
 
         cache_path = cls.cache_path_for_url(val, suffix=suffix)
         if cache_path.exists() and cache_path.stat().st_size > 0:
@@ -178,7 +396,11 @@ class MediaStorageService:
         return os.path.exists(path_or_url)
 
     @classmethod
-    async def upload_to_catbox(cls, local_path: str, userhash: Optional[str] = None) -> str:
+    async def upload_to_catbox(
+        cls,
+        local_path: str,
+        userhash: Optional[str] = None,
+    ) -> str:
         """
         Uploads a local file to Catbox.moe using the mandatory userhash so the file
         remains owned by the user and eligible for remote deletion via `deletefiles`.
@@ -221,7 +443,7 @@ class MediaStorageService:
         if not cls.is_remote_url(uploaded_url):
             raise RuntimeError(f"Catbox.moe returned unexpected upload response: {uploaded_url[:300]}")
 
-        # Warm local url_cache immediately so follow-up bubble/video steps avoid re-downloading
+        # Warm local url_cache immediately so follow-up steps work seamlessly if staging file is removed
         try:
             cache_dest = cls.cache_path_for_url(uploaded_url, suffix=src.suffix)
             if not cache_dest.exists():
@@ -295,19 +517,23 @@ class MediaStorageService:
         cls,
         local_path: str,
         *,
-        remove_local_after_upload: bool = True,
+        remove_local_after_upload: Optional[bool] = None,
     ) -> str:
         """
-        Persists a newly created or uploaded local file according to MEDIA_STORAGE_MODE.
-        - 'local': returns local_path unchanged.
+        Persists a newly created or uploaded local file according to MEDIA_STORAGE_MODE:
+        - 'local': keeps local file and returns local_path.
+        - 'local_catbox': keeps local file intact (1+1 / 1 SFX), mirrors to Catbox, records mapping, returns Catbox URL.
         - 'catbox': validates mandatory CATBOX_USERHASH, uploads to Catbox, caches under TEMP_DIR/url_cache,
-                    and returns the https://files.catbox.moe/... URL.
+                    removes local staging file when remove_local_after_upload=True, and returns Catbox URL.
         """
-        if settings.MEDIA_STORAGE_MODE != "catbox":
+        mode = (settings.MEDIA_STORAGE_MODE or "local").strip().lower()
+        if mode not in {"catbox", "local_catbox"}:
             return local_path
 
-        uploaded_url = await cls.upload_to_catbox(local_path)
-        if remove_local_after_upload:
+        resolved_hash = cls.require_catbox_userhash()
+        should_remove = (mode == "catbox") if remove_local_after_upload is None else bool(remove_local_after_upload)
+        uploaded_url = await cls.upload_to_catbox(local_path, userhash=resolved_hash)
+        if should_remove:
             try:
                 src = Path(local_path).resolve()
                 storage_root = settings.STORAGE_DIR.resolve()
@@ -315,6 +541,16 @@ class MediaStorageService:
                     src.unlink(missing_ok=True)
             except Exception as e:
                 logger.debug(f"Could not remove staging local copy {local_path}: {e}")
+        else:
+            # Mirror keeps local_path directly in STORAGE_DIR, so remove any duplicate TEMP url_cache copy
+            try:
+                dup_cache = cls.cache_path_for_url(uploaded_url, suffix=Path(local_path).suffix)
+                if dup_cache.exists():
+                    dup_cache.unlink(missing_ok=True)
+            except Exception:
+                pass
+            cls.record_mirror_mapping(uploaded_url, str(local_path))
+            await cls._record_mirror_db_entry(uploaded_url, str(local_path))
         return uploaded_url
 
     @classmethod
@@ -323,9 +559,10 @@ class MediaStorageService:
         paths_or_urls: Iterable[Optional[str]],
         userhash: Optional[str] = None,
     ) -> None:
-        """Deletes local files/url_cache copies and batches remote Catbox deletions."""
+        """Deletes local files, mirrored local copies, url_cache copies, and remote Catbox files."""
         catbox_urls: List[str] = []
         seen: Set[str] = set()
+        remote_items: List[str] = []
 
         for item in paths_or_urls:
             val = (item or "").strip()
@@ -334,6 +571,7 @@ class MediaStorageService:
             seen.add(val)
 
             if cls.is_remote_url(val):
+                remote_items.append(val)
                 # Remove any cached local files in url_cache for this URL
                 try:
                     digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:24]
@@ -350,6 +588,18 @@ class MediaStorageService:
                         p.unlink(missing_ok=True)
                 except Exception as e:
                     logger.warning(f"Failed deleting local file {val}: {e}")
+
+        if remote_items:
+            mirrored_locals = cls.pop_mirrored_local_paths(remote_items)
+            mirrored_locals.extend(await cls._delete_mirror_db_entries(remote_items))
+            storage_root = settings.STORAGE_DIR.resolve()
+            for lp in dict.fromkeys(mirrored_locals):
+                try:
+                    p = Path(lp).resolve()
+                    if p.exists() and p.is_file() and storage_root in p.parents:
+                        p.unlink(missing_ok=True)
+                except Exception as e:
+                    logger.warning(f"Failed deleting mirrored local file {lp}: {e}")
 
         if catbox_urls:
             await cls.delete_from_catbox(catbox_urls, userhash=userhash)
@@ -369,6 +619,19 @@ class MediaStorageService:
         resolved, val, cache_path = cls._resolve_cached_asset(path_or_url, suffix=suffix)
         if resolved or not val or not cache_path:
             return resolved
+
+        if cls.prefers_local_storage():
+            try:
+                from app.core.database import AsyncSessionLocal
+                from app.models.media_mirror import MediaMirror
+
+                async with AsyncSessionLocal() as s:
+                    row = await s.get(MediaMirror, val)
+                if row and row.local_path and os.path.exists(row.local_path):
+                    cls.record_mirror_mapping(val, row.local_path)
+                    return row.local_path
+            except Exception as e:
+                logger.debug(f"Could not check MediaMirror DB for {val}: {e}")
 
         async def _download_once() -> str:
             tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")

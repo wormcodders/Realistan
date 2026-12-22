@@ -6,13 +6,16 @@ class CharacterCreate(BaseModel):
     name: str
     tag: Optional[str] = None
     gender: Optional[str] = ""
+    voice_id: Optional[str] = ""
     description: Optional[str] = ""
     speaker_slot: Optional[int] = 0
     voice_sample_transcript: Optional[str] = ""
+    global_character_id: Optional[str] = None
 
 class CharacterUpdate(BaseModel):
     name: Optional[str] = None
     gender: Optional[str] = None
+    voice_id: Optional[str] = None
     description: Optional[str] = None
     speaker_slot: Optional[int] = None
     voice_sample_transcript: Optional[str] = None
@@ -20,9 +23,11 @@ class CharacterUpdate(BaseModel):
 class CharacterResponse(BaseModel):
     id: str
     episode_id: str
+    global_character_id: Optional[str] = None
     name: str
     tag: str
     gender: Optional[str] = ""
+    voice_id: Optional[str] = ""
     description: Optional[str]
     reference_image_url: Optional[str]
     voice_sample_audio_url: Optional[str]
@@ -31,6 +36,40 @@ class CharacterResponse(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class GlobalCharacterCreate(BaseModel):
+    name: str
+    default_tag: Optional[str] = None
+    gender: Optional[str] = ""
+    voice_id: Optional[str] = ""
+    description: Optional[str] = ""
+
+
+class GlobalCharacterUpdate(BaseModel):
+    name: Optional[str] = None
+    default_tag: Optional[str] = None
+    gender: Optional[str] = None
+    voice_id: Optional[str] = None
+    description: Optional[str] = None
+
+
+class GlobalCharacterResponse(BaseModel):
+    id: str
+    name: str
+    default_tag: str
+    gender: Optional[str] = ""
+    voice_id: Optional[str] = ""
+    description: Optional[str] = ""
+    reference_image_url: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ImportGlobalCharactersRequest(BaseModel):
+    global_character_ids: List[str] = Field(default_factory=list)
 
 class SceneUpdate(BaseModel):
     scene_heading: Optional[str] = None
@@ -42,9 +81,15 @@ class SceneUpdate(BaseModel):
     audio_approved: Optional[bool] = None
     sfx_prompt: Optional[str] = None
     sfx_duration: Optional[float] = None
+    sfx_timing: Optional[Dict[str, Any]] = None
     sfx_approved: Optional[bool] = None
     clip_approved: Optional[bool] = None
     status: Optional[str] = None
+
+class SceneGenerateSfxRequest(BaseModel):
+    prompt: Optional[str] = None
+    duration: Optional[float] = None
+    force_regenerate: bool = False
 
 class SceneResponse(BaseModel):
     id: str
@@ -59,15 +104,21 @@ class SceneResponse(BaseModel):
     image_prompt: str
     raw_image_url: Optional[str] = None
     image_url: Optional[str]
+    previous_raw_image_url: Optional[str] = None
+    previous_image_url: Optional[str] = None
     image_approved: bool
     bubble_positions: Optional[List[Dict[str, Any]]] = None
     audio_url: Optional[str]
     audio_duration: float
     audio_turn_timings: Optional[List[Dict[str, Any]]] = None
+    previous_audio_url: Optional[str] = None
+    previous_audio_duration: Optional[float] = None
+    previous_audio_turn_timings: Optional[List[Dict[str, Any]]] = None
     audio_approved: bool
     sfx_prompt: Optional[str]
     sfx_duration: float
     sfx_audio_url: Optional[str]
+    sfx_timing: Optional[Dict[str, Any]] = None
     sfx_approved: bool
     clip_url: Optional[str]
     clip_approved: bool
@@ -105,12 +156,14 @@ class EpisodeCreate(BaseModel):
     premise: Optional[str] = ""
     cover_image_url: Optional[str] = None
     narrator_voice: Optional[str] = "Man Voice"
+    narrator_voice_id: Optional[str] = ""
 
 class EpisodeUpdate(BaseModel):
     title: Optional[str] = None
     premise: Optional[str] = None
     cover_image_url: Optional[str] = None
     narrator_voice: Optional[str] = None
+    narrator_voice_id: Optional[str] = None
     current_step: Optional[str] = None
     outline_data: Optional[Dict[str, Any]] = None
     master_video_url: Optional[str] = None
@@ -118,9 +171,12 @@ class EpisodeUpdate(BaseModel):
 class OrchestrateRequest(BaseModel):
     target_scenes: Optional[int] = 5
     injected_data: Optional[Any] = None
+    smart_pace: bool = True
 
 class ScriptImportRequest(BaseModel):
     data: Any
+    smart_pace: bool = True
+    use_ai_pacing: bool = False
 
 class EpisodeResponse(BaseModel):
     id: str
@@ -128,6 +184,7 @@ class EpisodeResponse(BaseModel):
     cover_image_url: Optional[str]
     premise: Optional[str]
     narrator_voice: Optional[str] = "Man Voice"
+    narrator_voice_id: Optional[str] = ""
     aspect_ratio: str
     current_step: str
     outline_data: Optional[Dict[str, Any]]
@@ -184,13 +241,14 @@ class StorageSettingsStatusResponse(BaseModel):
     local_database_url: str
     has_supabase_url: bool
     masked_supabase_url: str
-    media_storage_mode: Literal["local", "catbox"]
+    media_storage_mode: Literal["local", "local_catbox", "catbox"]
     has_catbox_userhash: bool
     masked_catbox_userhash: str
     catbox_ready: bool
     on_render: bool
     requires_admin_key: bool
     runtime_updates_allowed: bool
+    local_mirror_urls: Dict[str, str] = Field(default_factory=dict)
 
 
 class DatabaseTestRequest(BaseModel):
@@ -207,7 +265,7 @@ class CatboxTestRequest(BaseModel):
 class StorageSettingsUpdateRequest(BaseModel):
     database_mode: Optional[Literal["local", "supabase"]] = None
     supabase_db_url: Optional[str] = None
-    media_storage_mode: Optional[Literal["local", "catbox"]] = None
+    media_storage_mode: Optional[Literal["local", "local_catbox", "catbox"]] = None
     catbox_userhash: Optional[str] = None
     clear_catbox_userhash: bool = False
     admin_key: Optional[str] = None

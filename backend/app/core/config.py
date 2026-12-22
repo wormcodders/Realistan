@@ -147,8 +147,8 @@ class Settings(BaseSettings):
     DATABASE_URL: str = f"sqlite+aiosqlite:///{BASE_DIR / 'storage' / 'realistan.db'}"
     SUPABASE_DB_URL: str = ""
 
-    # Media Storage (Local disk or Catbox.moe cloud with mandatory CATBOX_USERHASH)
-    MEDIA_STORAGE_MODE: str = "local"  # "local" | "catbox"
+    # Media Storage (Local disk, Local + Catbox Mirror Sync, or Catbox Cloud Only)
+    MEDIA_STORAGE_MODE: str = "local"  # "local" | "local_catbox" | "catbox"
     CATBOX_API_URL: str = "https://catbox.moe/user/api.php"
     CATBOX_USERHASH: str = ""
 
@@ -188,9 +188,11 @@ class Settings(BaseSettings):
     SFX_PROVIDER: str = "stable_audio"
     LLM_PROVIDER: str = "openai_compatible"
 
-    # Default 9:16 Portrait Dimensions
+    # Default 9:16 Portrait Dimensions & Video Render Acceleration
     DEFAULT_WIDTH: int = 1152
     DEFAULT_HEIGHT: int = 2048
+    VIDEO_HWACCEL: str = "auto"  # "auto" | "nvenc" | "cpu"
+    VIDEO_BATCH_CONCURRENCY: int = 0  # 0 = auto (3 on GPU NVENC, min(2, cpu_count) on CPU)
 
     model_config = SettingsConfigDict(
         env_file=[str(BASE_DIR / ".env"), str(ROOT_DIR / ".env")],
@@ -215,7 +217,7 @@ class Settings(BaseSettings):
             if "media_storage_mode" not in override:
                 self.MEDIA_STORAGE_MODE = "catbox"
 
-        if self.MEDIA_STORAGE_MODE not in {"local", "catbox"}:
+        if self.MEDIA_STORAGE_MODE not in {"local", "local_catbox", "catbox"}:
             self.MEDIA_STORAGE_MODE = "local"
 
     def get_runtime_settings_path(self) -> Path:
@@ -246,7 +248,7 @@ class Settings(BaseSettings):
             self.DATABASE_MODE = data["database_mode"]
         if isinstance(data.get("supabase_db_url"), str) and data["supabase_db_url"].strip():
             self.SUPABASE_DB_URL = data["supabase_db_url"].strip()
-        if data.get("media_storage_mode") in {"local", "catbox"}:
+        if data.get("media_storage_mode") in {"local", "local_catbox", "catbox"}:
             self.MEDIA_STORAGE_MODE = data["media_storage_mode"]
         if isinstance(data.get("catbox_userhash"), str) and data["catbox_userhash"].strip():
             self.CATBOX_USERHASH = data["catbox_userhash"].strip()

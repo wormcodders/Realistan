@@ -11,6 +11,7 @@ class Episode(Base):
     cover_image_url = Column(String(512), nullable=True)
     premise = Column(Text, nullable=True)
     narrator_voice = Column(String(128), default="Man Voice", nullable=True)
+    narrator_voice_id = Column(String(128), default="", nullable=True)
     aspect_ratio = Column(String(16), default="9:16")  # Fixed 9:16
     current_step = Column(String(64), default="CAST_SETUP")
     # Steps: CAST_SETUP -> OUTLINE_REVIEW -> SCRIPT_REVIEW -> MEDIA_REVIEW -> CLIPS_REVIEW -> COMPLETED

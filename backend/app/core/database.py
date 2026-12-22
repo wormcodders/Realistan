@@ -79,7 +79,7 @@ def _get_existing_columns(sync_conn) -> dict[str, set[str]]:
     inspector = inspect(sync_conn)
     tables = set(inspector.get_table_names())
     cols_by_table: dict[str, set[str]] = {}
-    for table in ("episodes", "hf_token_states", "characters", "scenes", "provider_modules"):
+    for table in ("episodes", "hf_token_states", "global_characters", "characters", "scenes", "provider_modules"):
         if table in tables:
             cols_by_table[table] = {c["name"] for c in inspector.get_columns(table)}
     return cols_by_table
@@ -91,32 +91,54 @@ async def init_db(target_engine: Optional[AsyncEngine] = None):
     import app.models  # noqa: F401
 
     active_engine = target_engine or engine
-    async with active_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with active_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
-        cols_by_table = await conn.run_sync(_get_existing_columns)
-        dialect_name = conn.dialect.name
-        datetime_type = "TIMESTAMP" if dialect_name == "postgresql" else "DATETIME"
+            cols_by_table = await conn.run_sync(_get_existing_columns)
+            dialect_name = conn.dialect.name
+            datetime_type = "TIMESTAMP" if dialect_name == "postgresql" else "DATETIME"
 
-        migrations = [
-            ("episodes", "master_video_url", "ALTER TABLE episodes ADD COLUMN master_video_url VARCHAR(512);"),
-            ("episodes", "narrator_voice", "ALTER TABLE episodes ADD COLUMN narrator_voice VARCHAR(128) DEFAULT 'Man Voice';"),
-            ("hf_token_states", "pool_order", "ALTER TABLE hf_token_states ADD COLUMN pool_order INTEGER DEFAULT 0;"),
-            ("hf_token_states", "exhausted_image_until", f"ALTER TABLE hf_token_states ADD COLUMN exhausted_image_until {datetime_type};"),
-            ("hf_token_states", "exhausted_tts_until", f"ALTER TABLE hf_token_states ADD COLUMN exhausted_tts_until {datetime_type};"),
-            ("hf_token_states", "exhausted_sfx_until", f"ALTER TABLE hf_token_states ADD COLUMN exhausted_sfx_until {datetime_type};"),
-            ("characters", "gender", "ALTER TABLE characters ADD COLUMN gender VARCHAR(128) DEFAULT '';"),
-            ("scenes", "ai_history", "ALTER TABLE scenes ADD COLUMN ai_history JSON;"),
-            ("scenes", "raw_image_url", "ALTER TABLE scenes ADD COLUMN raw_image_url VARCHAR(512);"),
-            ("scenes", "audio_turn_timings", "ALTER TABLE scenes ADD COLUMN audio_turn_timings JSON;"),
-            ("provider_modules", "parameters", "ALTER TABLE provider_modules ADD COLUMN parameters JSON;"),
-        ]
+            migrations = [
+                ("episodes", "master_video_url", "ALTER TABLE episodes ADD COLUMN master_video_url VARCHAR(512);"),
+                ("episodes", "narrator_voice", "ALTER TABLE episodes ADD COLUMN narrator_voice VARCHAR(128) DEFAULT 'Man Voice';"),
+                ("episodes", "narrator_voice_id", "ALTER TABLE episodes ADD COLUMN narrator_voice_id VARCHAR(128) DEFAULT '';"),
+                ("hf_token_states", "pool_order", "ALTER TABLE hf_token_states ADD COLUMN pool_order INTEGER DEFAULT 0;"),
+                ("hf_token_states", "exhausted_image_until", f"ALTER TABLE hf_token_states ADD COLUMN exhausted_image_until {datetime_type};"),
+                ("hf_token_states", "exhausted_tts_until", f"ALTER TABLE hf_token_states ADD COLUMN exhausted_tts_until {datetime_type};"),
+                ("hf_token_states", "exhausted_sfx_until", f"ALTER TABLE hf_token_states ADD COLUMN exhausted_sfx_until {datetime_type};"),
+                ("characters", "gender", "ALTER TABLE characters ADD COLUMN gender VARCHAR(128) DEFAULT '';"),
+                ("characters", "voice_id", "ALTER TABLE characters ADD COLUMN voice_id VARCHAR(128) DEFAULT '';"),
+                ("characters", "global_character_id", "ALTER TABLE characters ADD COLUMN global_character_id VARCHAR(36);"),
+                ("scenes", "ai_history", "ALTER TABLE scenes ADD COLUMN ai_history JSON;"),
+                ("scenes", "raw_image_url", "ALTER TABLE scenes ADD COLUMN raw_image_url VARCHAR(512);"),
+                ("scenes", "previous_raw_image_url", "ALTER TABLE scenes ADD COLUMN previous_raw_image_url VARCHAR(512);"),
+                ("scenes", "previous_image_url", "ALTER TABLE scenes ADD COLUMN previous_image_url VARCHAR(512);"),
+                ("scenes", "audio_turn_timings", "ALTER TABLE scenes ADD COLUMN audio_turn_timings JSON;"),
+                ("scenes", "previous_audio_url", "ALTER TABLE scenes ADD COLUMN previous_audio_url VARCHAR(512);"),
+                ("scenes", "previous_audio_duration", "ALTER TABLE scenes ADD COLUMN previous_audio_duration FLOAT;"),
+                ("scenes", "previous_audio_turn_timings", "ALTER TABLE scenes ADD COLUMN previous_audio_turn_timings JSON;"),
+                ("scenes", "sfx_timing", "ALTER TABLE scenes ADD COLUMN sfx_timing JSON;"),
+                ("provider_modules", "parameters", "ALTER TABLE provider_modules ADD COLUMN parameters JSON;"),
+            ]
 
-        for table_name, column_name, sql in migrations:
-            existing_cols = cols_by_table.get(table_name)
-            if existing_cols is None or column_name in existing_cols:
-                continue
-            await conn.execute(text(sql))
+            for table_name, column_name, sql in migrations:
+                existing_cols = cols_by_table.get(table_name)
+                if existing_cols is None or column_name in existing_cols:
+                    continue
+                await conn.execute(text(sql))
+    except Exception as e:
+        if target_engine is None:
+            rt_path = settings.get_runtime_settings_path()
+            rt_note = (
+                f" (overridden by {rt_path})"
+                if rt_path.exists() and settings._read_runtime_overrides()
+                else ""
+            )
+            logger.error(
+                f"Database initialization failed for {mask_database_url(settings.get_active_database_url())}{rt_note}: {e}"
+            )
+        raise
 
 
 async def test_database_connection(raw_url: str) -> dict:
@@ -144,11 +166,17 @@ async def load_persisted_app_settings(session: AsyncSession) -> None:
         rows = {row.key: (row.value or "") for row in result.scalars().all()}
         if rows.get("catbox_userhash") and not settings.CATBOX_USERHASH:
             settings.CATBOX_USERHASH = rows["catbox_userhash"].strip()
-        if rows.get("media_storage_mode") in {"local", "catbox"}:
+        if rows.get("media_storage_mode") in {"local", "local_catbox", "catbox"}:
             # Respect DB-saved media mode if no local runtime_settings.json override exists
+            import os
+            from app.core.config import is_truthy_env
+
             override = settings._read_runtime_overrides()
             if "media_storage_mode" not in override:
-                settings.MEDIA_STORAGE_MODE = rows["media_storage_mode"]
+                resolved_mode = rows["media_storage_mode"]
+                if is_truthy_env(os.environ.get("RENDER")) and resolved_mode == "local_catbox":
+                    resolved_mode = "catbox"
+                settings.MEDIA_STORAGE_MODE = resolved_mode
     except Exception as e:
         logger.warning(f"Could not load persisted app settings: {e}")
 

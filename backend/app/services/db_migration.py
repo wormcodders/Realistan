@@ -8,6 +8,7 @@ from app.core.config import mask_database_url, normalize_database_url, settings
 from app.core.database import build_engine, init_db, save_persisted_app_settings, utc_now
 from app.models.character import Character
 from app.models.episode import Episode
+from app.models.global_character import GlobalCharacter
 from app.models.provider_module import ProviderModule
 from app.models.scene import Scene
 from app.models.sfx_cache import SFXCacheItem
@@ -67,6 +68,7 @@ async def migrate_database(
 
     stats: Dict[str, int] = {
         "episodes": 0,
+        "global_characters": 0,
         "characters": 0,
         "scenes": 0,
         "provider_modules": 0,
@@ -86,6 +88,7 @@ async def migrate_database(
 
         async with SourceSession() as src:
             episodes = (await src.execute(select(Episode))).scalars().all()
+            global_characters = (await src.execute(select(GlobalCharacter))).scalars().all()
             characters = (await src.execute(select(Character))).scalars().all()
             scenes = (await src.execute(select(Scene))).scalars().all()
             modules = (await src.execute(select(ProviderModule))).scalars().all()
@@ -107,6 +110,7 @@ async def migrate_database(
                     existing.cover_image_url = cover
                     existing.premise = ep.premise
                     existing.narrator_voice = ep.narrator_voice or "Man Voice"
+                    existing.narrator_voice_id = getattr(ep, "narrator_voice_id", None) or ""
                     existing.aspect_ratio = ep.aspect_ratio
                     existing.current_step = ep.current_step
                     existing.outline_data = ep.outline_data
@@ -121,6 +125,7 @@ async def migrate_database(
                             cover_image_url=cover,
                             premise=ep.premise,
                             narrator_voice=ep.narrator_voice or "Man Voice",
+                            narrator_voice_id=getattr(ep, "narrator_voice_id", None) or "",
                             aspect_ratio=ep.aspect_ratio,
                             current_step=ep.current_step,
                             outline_data=ep.outline_data,
@@ -133,6 +138,41 @@ async def migrate_database(
                 stats["episodes"] += 1
             await dst.flush()
 
+            # 1b. Global Characters (migrated before episode Characters so foreign keys validate cleanly)
+            migrated_global_ids = {gc.id for gc in global_characters}
+            for gc in global_characters:
+                ref_img = await _migrate_media_ref(
+                    gc.reference_image_url, upload_media_to_catbox, resolved_userhash, upload_cache, stats
+                )
+                existing_gc = await dst.get(GlobalCharacter, gc.id)
+                if existing_gc:
+                    existing_gc.name = gc.name
+                    existing_gc.default_tag = gc.default_tag
+                    existing_gc.gender = gc.gender or ""
+                    existing_gc.voice_id = getattr(gc, "voice_id", None) or ""
+                    existing_gc.description = gc.description
+                    existing_gc.reference_image_url = ref_img
+                    existing_gc.updated_at = gc.updated_at or utc_now()
+                else:
+                    dst.add(
+                        GlobalCharacter(
+                            id=gc.id,
+                            name=gc.name,
+                            default_tag=gc.default_tag,
+                            gender=gc.gender or "",
+                            voice_id=getattr(gc, "voice_id", None) or "",
+                            description=gc.description,
+                            reference_image_url=ref_img,
+                            created_at=gc.created_at or utc_now(),
+                            updated_at=gc.updated_at or utc_now(),
+                        )
+                    )
+                stats["global_characters"] += 1
+            await dst.flush()
+
+            existing_dst_globals = set((await dst.execute(select(GlobalCharacter.id))).scalars().all())
+            valid_global_ids = migrated_global_ids | existing_dst_globals
+
             # 2. Characters
             for ch in characters:
                 ref_img = await _migrate_media_ref(
@@ -141,12 +181,19 @@ async def migrate_database(
                 voice_sample = await _migrate_media_ref(
                     ch.voice_sample_audio_url, upload_media_to_catbox, resolved_userhash, upload_cache, stats
                 )
+                linked_global_id = (
+                    ch.global_character_id
+                    if getattr(ch, "global_character_id", None) in valid_global_ids
+                    else None
+                )
                 existing = await dst.get(Character, ch.id)
                 if existing:
                     existing.episode_id = ch.episode_id
+                    existing.global_character_id = linked_global_id
                     existing.name = ch.name
                     existing.tag = ch.tag
                     existing.gender = ch.gender or ""
+                    existing.voice_id = getattr(ch, "voice_id", None) or ""
                     existing.description = ch.description
                     existing.reference_image_url = ref_img
                     existing.voice_sample_audio_url = voice_sample
@@ -158,9 +205,11 @@ async def migrate_database(
                         Character(
                             id=ch.id,
                             episode_id=ch.episode_id,
+                            global_character_id=linked_global_id,
                             name=ch.name,
                             tag=ch.tag,
                             gender=ch.gender or "",
+                            voice_id=getattr(ch, "voice_id", None) or "",
                             description=ch.description,
                             reference_image_url=ref_img,
                             voice_sample_audio_url=voice_sample,
@@ -196,6 +245,27 @@ async def migrate_database(
                 audio = await _migrate_media_ref(
                     sc.audio_url, upload_media_to_catbox, resolved_userhash, upload_cache, stats
                 )
+                prev_raw_img = await _migrate_media_ref(
+                    getattr(sc, "previous_raw_image_url", None),
+                    upload_media_to_catbox,
+                    resolved_userhash,
+                    upload_cache,
+                    stats,
+                )
+                prev_img = await _migrate_media_ref(
+                    getattr(sc, "previous_image_url", None),
+                    upload_media_to_catbox,
+                    resolved_userhash,
+                    upload_cache,
+                    stats,
+                )
+                prev_audio = await _migrate_media_ref(
+                    getattr(sc, "previous_audio_url", None),
+                    upload_media_to_catbox,
+                    resolved_userhash,
+                    upload_cache,
+                    stats,
+                )
                 sfx = await _migrate_media_ref(
                     sc.sfx_audio_url, upload_media_to_catbox, resolved_userhash, upload_cache, stats
                 )
@@ -216,15 +286,21 @@ async def migrate_database(
                     existing.negative_prompt = sc.negative_prompt
                     existing.raw_image_url = raw_img
                     existing.image_url = img
+                    existing.previous_raw_image_url = prev_raw_img
+                    existing.previous_image_url = prev_img
                     existing.image_approved = sc.image_approved
                     existing.bubble_positions = sc.bubble_positions
                     existing.audio_url = audio
                     existing.audio_duration = sc.audio_duration
                     existing.audio_turn_timings = sc.audio_turn_timings
+                    existing.previous_audio_url = prev_audio
+                    existing.previous_audio_duration = getattr(sc, "previous_audio_duration", None)
+                    existing.previous_audio_turn_timings = getattr(sc, "previous_audio_turn_timings", None)
                     existing.audio_approved = sc.audio_approved
                     existing.sfx_prompt = sc.sfx_prompt
                     existing.sfx_duration = sc.sfx_duration
                     existing.sfx_audio_url = sfx
+                    existing.sfx_timing = getattr(sc, "sfx_timing", None)
                     existing.sfx_approved = sc.sfx_approved
                     existing.clip_url = clip
                     existing.clip_approved = sc.clip_approved
@@ -245,15 +321,21 @@ async def migrate_database(
                             negative_prompt=sc.negative_prompt,
                             raw_image_url=raw_img,
                             image_url=img,
+                            previous_raw_image_url=prev_raw_img,
+                            previous_image_url=prev_img,
                             image_approved=sc.image_approved,
                             bubble_positions=sc.bubble_positions,
                             audio_url=audio,
                             audio_duration=sc.audio_duration,
                             audio_turn_timings=sc.audio_turn_timings,
+                            previous_audio_url=prev_audio,
+                            previous_audio_duration=getattr(sc, "previous_audio_duration", None),
+                            previous_audio_turn_timings=getattr(sc, "previous_audio_turn_timings", None),
                             audio_approved=sc.audio_approved,
                             sfx_prompt=sc.sfx_prompt,
                             sfx_duration=sc.sfx_duration,
                             sfx_audio_url=sfx,
+                            sfx_timing=getattr(sc, "sfx_timing", None),
                             sfx_approved=sc.sfx_approved,
                             clip_url=clip,
                             clip_approved=sc.clip_approved,

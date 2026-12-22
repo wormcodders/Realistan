@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowRight, Film, Sparkles, Edit3, Image as ImageIcon, Upload, Trash2 } from 'lucide-react';
-import { Episode } from '../types';
+import { Episode, GlobalCharacter } from '../types';
 import { api } from '../api/client';
 import { NavigationStepper } from './NavigationStepper';
 import { CharacterManager } from './CharacterManager';
@@ -12,6 +12,8 @@ import { FinalEpisodeView } from './FinalEpisodeView';
 
 interface EpisodeStudioProps {
   episode: Episode;
+  globalCast: GlobalCharacter[];
+  onOpenGlobalCast: () => void;
   onRefresh: () => void;
   onBackToDashboard?: () => void;
   onOpenModuleManager?: () => void;
@@ -19,6 +21,8 @@ interface EpisodeStudioProps {
 
 export const EpisodeStudio: React.FC<EpisodeStudioProps> = ({
   episode,
+  globalCast,
+  onOpenGlobalCast,
   onRefresh,
   onBackToDashboard,
   onOpenModuleManager
@@ -185,7 +189,10 @@ export const EpisodeStudio: React.FC<EpisodeStudioProps> = ({
             <CharacterManager
               episodeId={episode.id}
               characters={episode.characters}
+              globalCast={globalCast}
+              onOpenGlobalCast={onOpenGlobalCast}
               narratorVoice={episode.narrator_voice}
+              narratorVoiceId={episode.narrator_voice_id}
               onRefresh={onRefresh}
             />
           </div>

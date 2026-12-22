@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { X, ArrowLeftRight, Check, RotateCcw, Move, Navigation, HelpCircle, MessageSquare, Cloud, Type, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Scene, Character } from '../types';
 import { api } from '../api/client';
+import { repairMissingTagBrackets } from '../utils/dialogueTags';
 
 interface BubbleEditorModalProps {
   scene: Scene;
@@ -332,8 +333,8 @@ export const BubbleEditorModal: React.FC<BubbleEditorModalProps> = ({
     .filter(l => l && !/^(?:NARRATOR|NARRATION|VOICEOVER)\s*[:\-]/i.test(l) && !/\[(?:narration|narrator|voiceover)\]/i.test(l));
   const parsedBubbles: ParsedBubble[] = lines.map((l, idx) => {
     let speakerSlot = idx;
-    // Auto-heal missing opening '[' bracket if line has 'confident]' or similar
-    const safeLine = l.replace(/(^|[\s:])([a-zA-Z_]+)\]/g, '$1[$2]');
+    // Safely heal missing opening '[' brackets and comma-separated [expr1, expr2] tags
+    const safeLine = repairMissingTagBrackets(l);
     let rawContent = safeLine;
 
     const slotMatch = safeLine.match(/^S(\d+)(?:\s*[\(\[][^:\)\]]+[\)\]])?\s*[:\-]\s*(.*)$/);

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Clapperboard, CheckCircle2, ArrowRight, Volume2, VolumeX, Image as ImageIcon, MessageSquare, Tag, Users, Plus, Trash2, Edit3, Sparkles, Send, RefreshCw, Square, History, AlertCircle } from 'lucide-react';
 import { Episode, Scene, Character } from '../types';
 import { api } from '../api/client';
+import { repairMissingTagBrackets } from '../utils/dialogueTags';
 
 interface ScreenplayViewProps {
   episode: Episode;
@@ -31,8 +32,8 @@ function parseDialogueLines(dialogueStr: string, characters: Character[]): Parse
 
   return lines.map((line, idx) => {
     let slot = idx;
-    // Auto-heal missing opening '[' bracket if line has 'confident]' or similar
-    const safeLine = line.replace(/(^|[\s:])([a-zA-Z_]+)\]/g, '$1[$2]');
+    // Safely heal missing opening '[' brackets and comma-separated [expr1, expr2] tags
+    const safeLine = repairMissingTagBrackets(line);
     let content = safeLine;
 
     // Dedicated Opening / Storyteller Narrator line (slot -1, separate from S0..S3 cast)
@@ -438,6 +439,7 @@ export const ScreenplayView: React.FC<ScreenplayViewProps> = ({
         {scenes.map((scene, idx) => {
           const parsedLines = parseDialogueLines(scene.dialogue, characters);
           const isRawMode = viewModes[scene.id] === 'raw';
+          const planMeta = episode.outline_data?.scene_plans?.[idx];
 
           return (
             <div
@@ -459,7 +461,20 @@ export const ScreenplayView: React.FC<ScreenplayViewProps> = ({
                   />
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap justify-end">
+                  {planMeta && (planMeta.pace_action === 'split' || planMeta.pace_action === 'merged') && (
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase tracking-wider border ${
+                        planMeta.pace_action === 'split'
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                          : 'bg-violet-500/15 text-violet-300 border-violet-500/30'
+                      }`}
+                      title={planMeta.pace_reason || undefined}
+                    >
+                      {planMeta.pace_action === 'split' ? 'Split Shot' : 'Merged Static'}
+                      {planMeta.location_anchor ? ` · ${planMeta.location_anchor}` : ''}
+                    </span>
+                  )}
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 uppercase tracking-wider flex items-center gap-1">
                     <Users className="w-3 h-3" />
                     <span>{scene.speaker || "All Featured Characters"}</span>

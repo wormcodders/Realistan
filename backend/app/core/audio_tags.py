@@ -97,6 +97,9 @@ def extract_sfx_and_clean_dialogue(text: str) -> Tuple[str, List[str]]:
     3. Extracts physical environmental sounds (e.g. [door slams]) into SFX cues.
     Returns: (cleaned_dialogue, list_of_sfx_prompts)
     """
+    from app.core.dialogue_processor import repair_missing_tag_brackets
+
+    text = repair_missing_tag_brackets(text)
     found_sfx = []
 
     def replacer(match):

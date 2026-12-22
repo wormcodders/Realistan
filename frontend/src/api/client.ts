@@ -2,8 +2,10 @@ import axios from 'axios';
 import {
   Episode,
   Character,
+  GlobalCharacter,
   Scene,
   SceneModifyResponse,
+  AudioTurnTiming,
   TokenStatus,
   Drama3Tags,
   ProviderModule,
@@ -12,6 +14,9 @@ import {
   CatboxTestResult,
   DatabaseMigrateResult,
   AuthStatus,
+  FishVoiceOption,
+  SfxTimingConfig,
+  VideoAccelStatus,
 } from '../types';
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
@@ -21,6 +26,28 @@ const TOKEN_STORAGE_KEY = 'realistan_admin_token';
 axios.defaults.withCredentials = true;
 
 let unauthorizedHandler: (() => void) | null = null;
+let _mediaMode: 'local' | 'local_catbox' | 'catbox' = 'local';
+let _onRender = false;
+let _hasLoadedStorageConfig = false;
+let _localMirrorUrls: Record<string, string> = {};
+
+function _syncMirrorConfig(status?: StorageSettingsStatus | null): void {
+  if (!status) return;
+  _mediaMode = status.media_storage_mode;
+  _onRender = Boolean(status.on_render);
+  _hasLoadedStorageConfig = true;
+  _localMirrorUrls = status.local_mirror_urls || {};
+}
+
+async function _refreshMirrorsIfLocal(): Promise<void> {
+  if (_onRender || _mediaMode === 'catbox') return;
+  try {
+    const res = await axios.get<StorageSettingsStatus>(`${API_BASE}/settings/storage`);
+    _syncMirrorConfig(res.data);
+  } catch {
+    // Fallback endpoint (/settings/local-media) still resolves newly created local mirrors cleanly.
+  }
+}
 
 function getStoredToken(): string | null {
   try {
@@ -104,7 +131,13 @@ export const api = {
     return res.data;
   },
 
-  createEpisode: async (data: { title?: string; premise?: string; cover_image_url?: string }): Promise<Episode> => {
+  createEpisode: async (data: {
+    title?: string;
+    premise?: string;
+    cover_image_url?: string;
+    narrator_voice?: string;
+    narrator_voice_id?: string;
+  }): Promise<Episode> => {
     const res = await axios.post(`${API_BASE}/episodes`, data);
     return res.data;
   },
@@ -127,16 +160,27 @@ export const api = {
     const formData = new FormData();
     formData.append('file', file);
     const res = await axios.post(`${API_BASE}/episodes/${id}/upload-cover`, formData);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
-  orchestrateStoryline: async (id: string, target_scenes: number = 5, injected_data?: any): Promise<any> => {
-    const res = await axios.post(`${API_BASE}/episodes/${id}/orchestrate`, { target_scenes, injected_data });
+  orchestrateStoryline: async (
+    id: string,
+    target_scenes: number = 5,
+    injected_data?: any,
+    smart_pace: boolean = true
+  ): Promise<any> => {
+    const res = await axios.post(`${API_BASE}/episodes/${id}/orchestrate`, { target_scenes, injected_data, smart_pace });
     return res.data;
   },
 
-  importScript: async (id: string, data: any): Promise<Episode> => {
-    const res = await axios.post(`${API_BASE}/episodes/${id}/import-script`, { data });
+  importScript: async (
+    id: string,
+    data: any,
+    smart_pace: boolean = true,
+    use_ai_pacing: boolean = false
+  ): Promise<Episode> => {
+    const res = await axios.post(`${API_BASE}/episodes/${id}/import-script`, { data, smart_pace, use_ai_pacing });
     return res.data;
   },
 
@@ -150,7 +194,45 @@ export const api = {
 
   renderFinalEpisode: async (id: string): Promise<{ master_video_url: string; status: string }> => {
     const res = await axios.post(`${API_BASE}/episodes/${id}/render-episode`);
+    await _refreshMirrorsIfLocal();
     return res.data;
+  },
+
+  // Global Cast Library
+  listGlobalCast: async (): Promise<GlobalCharacter[]> => {
+    const res = await axios.get(`${API_BASE}/global-cast`);
+    return res.data;
+  },
+
+  createGlobalCharacter: async (data: {
+    name: string;
+    default_tag?: string;
+    gender?: string;
+    voice_id?: string;
+    description?: string;
+  }): Promise<GlobalCharacter> => {
+    const res = await axios.post(`${API_BASE}/global-cast`, data);
+    return res.data;
+  },
+
+  updateGlobalCharacter: async (
+    id: string,
+    data: Partial<Pick<GlobalCharacter, 'name' | 'default_tag' | 'gender' | 'voice_id' | 'description'>>
+  ): Promise<GlobalCharacter> => {
+    const res = await axios.patch(`${API_BASE}/global-cast/${id}`, data);
+    return res.data;
+  },
+
+  uploadGlobalCharacterReference: async (id: string, file: File): Promise<{ reference_image_url: string }> => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const res = await axios.post(`${API_BASE}/global-cast/${id}/upload-reference`, formData);
+    await _refreshMirrorsIfLocal();
+    return res.data;
+  },
+
+  deleteGlobalCharacter: async (id: string): Promise<void> => {
+    await axios.delete(`${API_BASE}/global-cast/${id}`);
   },
 
   // Characters
@@ -164,8 +246,25 @@ export const api = {
     return res.data;
   },
 
+  addCharactersFromGlobal: async (episodeId: string, globalCharacterIds: string[]): Promise<Character[]> => {
+    const res = await axios.post(`${API_BASE}/episodes/${episodeId}/characters/from-global`, {
+      global_character_ids: globalCharacterIds,
+    });
+    return res.data;
+  },
+
   updateCharacter: async (id: string, data: Partial<Character>): Promise<Character> => {
     const res = await axios.patch(`${API_BASE}/characters/${id}`, data);
+    return res.data;
+  },
+
+  saveCharacterToGlobal: async (id: string): Promise<GlobalCharacter> => {
+    const res = await axios.post(`${API_BASE}/characters/${id}/save-to-global`);
+    return res.data;
+  },
+
+  syncCharacterFromGlobal: async (id: string): Promise<Character> => {
+    const res = await axios.post(`${API_BASE}/characters/${id}/sync-from-global`);
     return res.data;
   },
 
@@ -173,6 +272,7 @@ export const api = {
     const formData = new FormData();
     formData.append('file', file);
     const res = await axios.post(`${API_BASE}/characters/${id}/upload-reference`, formData);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
@@ -228,6 +328,7 @@ export const api = {
 
   generateSceneImage: async (id: string): Promise<{ image_url: string }> => {
     const res = await axios.post(`${API_BASE}/scenes/${id}/generate-image`);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
@@ -240,6 +341,7 @@ export const api = {
     }
   ): Promise<{ image_url: string; bubble_positions?: Array<{ bubble_idx?: number; slot: number; speaker_slot?: number; x_pct: number; y_pct: number; w_pct?: number; h_pct?: number; tail_dir?: string; bubble_type?: 'speech' | 'thought'; font_size?: number }> }> => {
     const res = await axios.post(`${API_BASE}/scenes/${id}/burn-bubbles`, options || {});
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
@@ -252,6 +354,7 @@ export const api = {
     }
   ): Promise<{ image_url: string; has_bubbles: boolean; bubble_positions?: Array<{ bubble_idx?: number; slot: number; speaker_slot?: number; x_pct: number; y_pct: number; w_pct?: number; h_pct?: number; tail_dir?: string; bubble_type?: 'speech' | 'thought'; font_size?: number }> }> => {
     const res = await axios.post(`${API_BASE}/scenes/${id}/toggle-bubbles`, options || {});
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
@@ -259,51 +362,115 @@ export const api = {
     const formData = new FormData();
     formData.append('file', file);
     const res = await axios.post(`${API_BASE}/scenes/${id}/upload-custom-image`, formData);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
   generateSceneVoice: async (id: string, speed: number = 1.0): Promise<{ audio_url: string; audio_duration: number }> => {
     const res = await axios.post(`${API_BASE}/scenes/${id}/generate-voice?speed=${speed}`);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
   adjustSceneVoiceSpeed: async (id: string, speed: number): Promise<{ audio_url: string; audio_duration: number }> => {
     const res = await axios.post(`${API_BASE}/scenes/${id}/adjust-voice-speed`, { speed });
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
-  generateSceneSfx: async (id: string): Promise<{ sfx_audio_url: string; cached: boolean }> => {
-    const res = await axios.post(`${API_BASE}/scenes/${id}/generate-sfx`);
+  realignSceneTimings: async (id: string): Promise<{ audio_turn_timings: AudioTurnTiming[] | null; audio_duration: number }> => {
+    const res = await axios.post(`${API_BASE}/scenes/${id}/realign-timings`);
+    return res.data;
+  },
+
+  generateSceneSfx: async (
+    id: string,
+    options?: { prompt?: string; duration?: number; force_regenerate?: boolean }
+  ): Promise<{ sfx_audio_url: string; cached: boolean; sfx_prompt?: string; sfx_duration?: number }> => {
+    const res = await axios.post(`${API_BASE}/scenes/${id}/generate-sfx`, options || {});
+    await _refreshMirrorsIfLocal();
+    return res.data;
+  },
+
+  restorePreviousSceneImage: async (id: string): Promise<{ image_url: string; raw_image_url: string }> => {
+    const res = await axios.post(`${API_BASE}/scenes/${id}/restore-previous-image`);
+    await _refreshMirrorsIfLocal();
+    return res.data;
+  },
+
+  restorePreviousSceneVoice: async (id: string): Promise<{ audio_url: string; audio_duration: number }> => {
+    const res = await axios.post(`${API_BASE}/scenes/${id}/restore-previous-voice`);
+    await _refreshMirrorsIfLocal();
+    return res.data;
+  },
+
+  cleanupStorage: async (options?: {
+    includeLocalSqliteRefs?: boolean;
+    clearTemp?: boolean;
+    adminKey?: string;
+  }): Promise<{
+    ok: boolean;
+    removed_media_files: number;
+    removed_sfx_files: number;
+    removed_temp_files: number;
+    deduplicated_sfx_rows: number;
+    retained_referenced_files: number;
+    freed_mb: number;
+  }> => {
+    const params = new URLSearchParams({
+      include_local_sqlite_refs: String(options?.includeLocalSqliteRefs ?? true),
+      clear_temp: String(options?.clearTemp ?? true),
+    });
+    const res = await axios.post(
+      `${API_BASE}/settings/cleanup-storage?${params.toString()}`,
+      {},
+      {
+        headers: options?.adminKey ? { 'X-Settings-Admin-Key': options.adminKey } : undefined,
+      }
+    );
+    return res.data;
+  },
+
+  previewSceneAudioMix: async (id: string, sfxTiming?: SfxTimingConfig | null): Promise<Blob> => {
+    const res = await axios.post(`${API_BASE}/scenes/${id}/preview-mix`, sfxTiming || null, {
+      responseType: 'blob',
+    });
     return res.data;
   },
 
   renderSceneClip: async (
     id: string,
-    motionStyle: string = 'push_in',
+    motionStyle: string = 'speaker_focus',
     animateDialogue: boolean = true,
-    sfxPosition: 'before' | 'after' = 'before'
+    sfxPosition?: 'before' | 'after'
   ): Promise<{ clip_url: string }> => {
-    const res = await axios.post(`${API_BASE}/scenes/${id}/render-clip?motion_style=${motionStyle}&animate_dialogue=${animateDialogue}&sfx_position=${sfxPosition}&sfx_gap=1.5`);
+    const sfxQuery = sfxPosition ? `&sfx_position=${sfxPosition}&sfx_gap=1.5` : '';
+    const res = await axios.post(`${API_BASE}/scenes/${id}/render-clip?motion_style=${motionStyle}&animate_dialogue=${animateDialogue}${sfxQuery}`);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
   batchGenerateImages: async (episodeId: string): Promise<{ generated_count: number }> => {
     const res = await axios.post(`${API_BASE}/episodes/${episodeId}/batch-generate-images`);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
   batchGenerateVoices: async (episodeId: string): Promise<{ generated_count: number }> => {
     const res = await axios.post(`${API_BASE}/episodes/${episodeId}/batch-generate-voices`);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
   batchRenderClips: async (
     episodeId: string,
-    motionStyle: string = 'push_in',
+    motionStyle: string = 'speaker_focus',
     animateDialogue: boolean = true,
-    sfxPosition: 'before' | 'after' = 'before'
+    sfxPosition?: 'before' | 'after'
   ): Promise<{ rendered_count: number }> => {
-    const res = await axios.post(`${API_BASE}/episodes/${episodeId}/batch-render-clips?motion_style=${motionStyle}&animate_dialogue=${animateDialogue}&sfx_position=${sfxPosition}&sfx_gap=1.5`);
+    const sfxQuery = sfxPosition ? `&sfx_position=${sfxPosition}&sfx_gap=1.5` : '';
+    const res = await axios.post(`${API_BASE}/episodes/${episodeId}/batch-render-clips?motion_style=${motionStyle}&animate_dialogue=${animateDialogue}${sfxQuery}`);
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
@@ -320,6 +487,13 @@ export const api = {
 
   deleteToken: async (tokenHash: string): Promise<void> => {
     await axios.delete(`${API_BASE}/tokens/${tokenHash}`);
+  },
+
+  searchFishVoices: async (query = '', language = 'hi'): Promise<FishVoiceOption[]> => {
+    const res = await axios.get(`${API_BASE}/tokens/fish-voices`, {
+      params: { query, language },
+    });
+    return res.data;
   },
 
   resetTokens: async (): Promise<void> => {
@@ -361,8 +535,14 @@ export const api = {
   },
 
   // Storage & Database Settings
+  getVideoAccelStatus: async (): Promise<VideoAccelStatus> => {
+    const res = await axios.get(`${API_BASE}/settings/video-accel`);
+    return res.data;
+  },
+
   getStorageSettings: async (): Promise<StorageSettingsStatus> => {
     const res = await axios.get(`${API_BASE}/settings/storage`);
+    _syncMirrorConfig(res.data);
     return res.data;
   },
 
@@ -386,12 +566,28 @@ export const api = {
   updateStorageSettings: async (payload: {
     database_mode?: 'local' | 'supabase';
     supabase_db_url?: string;
-    media_storage_mode?: 'local' | 'catbox';
+    media_storage_mode?: 'local' | 'local_catbox' | 'catbox';
     catbox_userhash?: string;
     clear_catbox_userhash?: boolean;
     admin_key?: string;
   }): Promise<StorageSettingsStatus> => {
     const res = await axios.put(`${API_BASE}/settings/storage`, payload);
+    _syncMirrorConfig(res.data);
+    return res.data;
+  },
+
+  syncLocalMediaToCatbox: async (payload?: {
+    catbox_userhash?: string;
+    admin_key?: string;
+  }): Promise<{
+    ok: boolean;
+    uploaded_files: number;
+    updated_references: number;
+    already_remote: number;
+    skipped_missing: number;
+  }> => {
+    const res = await axios.post(`${API_BASE}/settings/sync-catbox`, payload || {});
+    await _refreshMirrorsIfLocal();
     return res.data;
   },
 
@@ -403,13 +599,34 @@ export const api = {
     admin_key?: string;
   }): Promise<DatabaseMigrateResult> => {
     const res = await axios.post(`${API_BASE}/settings/database/migrate`, payload);
+    if (res.data?.active_status) {
+      _syncMirrorConfig(res.data.active_status);
+    }
     return res.data;
+  },
+
+  appendCacheBust: (url: string, key: string | number): string => {
+    if (!url) return '';
+    return `${url}${url.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(key))}`;
   },
 
   // Asset URL converter
   getMediaUrl: (path?: string): string => {
     if (!path) return '';
-    if (path.startsWith('http://') || path.startsWith('https://')) return path;
+    if (path.startsWith('http://') || path.startsWith('https://')) {
+      const prefersLocal =
+        _hasLoadedStorageConfig &&
+        !_onRender &&
+        (_mediaMode === 'local' || _mediaMode === 'local_catbox');
+      if (prefersLocal) {
+        const localRel = _localMirrorUrls[path];
+        if (localRel) {
+          return `${API_ORIGIN}${localRel}`;
+        }
+        return `${API_BASE}/settings/local-media?url=${encodeURIComponent(path)}`;
+      }
+      return path;
+    }
     const clean = path.replace(/\\/g, '/');
     const idx = clean.indexOf('/storage/media/');
     if (idx !== -1) {

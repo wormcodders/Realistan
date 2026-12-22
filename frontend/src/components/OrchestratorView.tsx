@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Sparkles, CheckCircle2, ArrowRight, BookOpen, Cpu, Sliders, Plus, Minus, Trash2, Save, MapPin, Code2, Upload, FileText, Check, AlertCircle, ChevronDown, ChevronUp } from 'lucide-react';
-import { Episode } from '../types';
+import { Sparkles, CheckCircle2, ArrowRight, BookOpen, Cpu, Sliders, Plus, Minus, Trash2, Save, MapPin, Code2, Upload, FileText, Check, AlertCircle, ChevronDown, ChevronUp, Scissors, GitMerge, Wand2 } from 'lucide-react';
+import { Episode, ScenePlanItem } from '../types';
 import { api } from '../api/client';
 import { MentionInput } from './MentionInput';
 
@@ -28,14 +28,22 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
   const [jsonValidCount, setJsonValidCount] = useState<number | null>(null);
   const [isImportingDirect, setIsImportingDirect] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [smartPace, setSmartPace] = useState<boolean>(true);
+  const [useAiPacingOnImport, setUseAiPacingOnImport] = useState<boolean>(false);
 
   const outline = episode.outline_data;
   const [beats, setBeats] = useState<string[]>(outline?.narrative_beats || []);
+  const [scenePlans, setScenePlans] = useState<ScenePlanItem[]>(outline?.scene_plans || []);
   const [primarySetting, setPrimarySetting] = useState<string>(outline?.primary_setting || '');
 
   useEffect(() => {
     if (outline?.narrative_beats) {
       setBeats(outline.narrative_beats);
+    }
+    if (outline?.scene_plans) {
+      setScenePlans(outline.scene_plans);
+    } else if (outline?.narrative_beats) {
+      setScenePlans([]);
     }
     if (outline?.primary_setting) {
       setPrimarySetting(outline.primary_setting);
@@ -129,7 +137,7 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
     try {
       setIsImportingDirect(true);
       const parsed = JSON.parse(injectedJsonText.trim());
-      const updatedEp = await api.importScript(episode.id, parsed);
+      const updatedEp = await api.importScript(episode.id, parsed, smartPace, useAiPacingOnImport);
       onOutlineApproved(updatedEp);
     } catch (err: any) {
       console.error(err);
@@ -152,7 +160,7 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
           // invalid handled
         }
       }
-      await api.orchestrateStoryline(episode.id, targetScenes, parsedInjected);
+      await api.orchestrateStoryline(episode.id, targetScenes, parsedInjected, smartPace);
       onRefresh();
     } catch (err: any) {
       console.error(err);
@@ -162,20 +170,202 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
     }
   };
 
+  const _syncPlanArray = (nextBeats: string[], nextPlans: ScenePlanItem[]): ScenePlanItem[] => {
+    return nextBeats.map((b, i) => {
+      const existing = nextPlans[i];
+      if (existing) {
+        return { ...existing, scene_number: i + 1, beat: b };
+      }
+      return {
+        scene_number: i + 1,
+        beat: b,
+        location_anchor: primarySetting ? primarySetting.slice(0, 60) : `Slide ${i + 1}`,
+        pace_action: 'kept',
+        source_scene_numbers: [i + 1],
+        pace_reason: '',
+      };
+    });
+  };
+
   const handleBeatChange = (index: number, val: string) => {
     const updated = [...beats];
     updated[index] = val;
     setBeats(updated);
+    if (scenePlans.length > 0) {
+      const nextPlans = _syncPlanArray(updated, scenePlans);
+      nextPlans[index] = { ...nextPlans[index], beat: val };
+      setScenePlans(nextPlans);
+    }
   };
 
   const handleAddBeat = () => {
     const nextNum = beats.length + 1;
-    setBeats([...beats, `Scene ${nextNum}: Dramatic beat description`]);
+    const newBeat = `Scene ${nextNum}: Dramatic beat description`;
+    const nextBeats = [...beats, newBeat];
+    setBeats(nextBeats);
+    if (scenePlans.length > 0) {
+      setScenePlans([
+        ..._syncPlanArray(beats, scenePlans),
+        {
+          scene_number: nextNum,
+          beat: newBeat,
+          pace_action: 'created',
+          source_scene_numbers: [],
+          pace_reason: 'Added manually during Checkpoint 1 review.',
+        },
+      ]);
+    }
   };
 
   const handleRemoveBeat = (index: number) => {
     const updated = beats.filter((_, i) => i !== index);
     setBeats(updated);
+    if (scenePlans.length > 0) {
+      const filtered = scenePlans.filter((_, i) => i !== index);
+      setScenePlans(_syncPlanArray(updated, filtered));
+    }
+  };
+
+  const handleSplitBeat = (index: number) => {
+    const origBeat = beats[index] || `Scene ${index + 1}`;
+    const cleanOrig = origBeat.replace(/^Scene\s*\d+\s*[:\-–—]?\s*/i, '').trim();
+    const partABeat = `Scene ${index + 1} (Part A): ${cleanOrig}`;
+    const partBBeat = `Scene ${index + 2} (Part B): Visual cut / next action following ${cleanOrig.slice(0, 60)}`;
+    const nextBeats = [
+      ...beats.slice(0, index),
+      partABeat,
+      partBBeat,
+      ...beats.slice(index + 1),
+    ];
+
+    const origPlan: ScenePlanItem = scenePlans[index] || {
+      scene_number: index + 1,
+      beat: origBeat,
+      source_scene_numbers: [index + 1],
+    };
+    const origDialogueLines = (origPlan.dialogue_slice || '').split(/\r?\n/).filter((l) => l.trim());
+    const mid = Math.ceil(origDialogueLines.length / 2);
+    const dlgA = origDialogueLines.slice(0, mid).join('\n');
+    const dlgB = origDialogueLines.slice(mid).join('\n');
+    const srcNums = origPlan.source_scene_numbers?.length ? origPlan.source_scene_numbers : [index + 1];
+
+    const planA: ScenePlanItem = {
+      ...origPlan,
+      beat: partABeat,
+      pace_action: 'split',
+      source_scene_numbers: srcNums,
+      pace_reason: 'Manually split into two distinct visual shots in Checkpoint 1.',
+      dialogue_slice: dlgA,
+    };
+    const planB: ScenePlanItem = {
+      scene_number: index + 2,
+      beat: partBBeat,
+      location_anchor: origPlan.location_anchor ? `${origPlan.location_anchor} (Next Angle / Area)` : 'Next Visual Location',
+      visual_shot: `New camera shot following ${cleanOrig.slice(0, 80)}`,
+      pace_action: 'split',
+      source_scene_numbers: srcNums,
+      pace_reason: 'Manually split into two distinct visual shots in Checkpoint 1.',
+      dialogue_slice: dlgB,
+    };
+    const basePlans = scenePlans.length > 0 ? scenePlans : _syncPlanArray(beats, []);
+    const nextPlans = [
+      ...basePlans.slice(0, index),
+      planA,
+      planB,
+      ...basePlans.slice(index + 1),
+    ];
+    setBeats(nextBeats);
+    setScenePlans(_syncPlanArray(nextBeats, nextPlans));
+  };
+
+  const handleMergeBeatWithNext = (index: number) => {
+    if (index >= beats.length - 1) return;
+    const beatA = beats[index] || '';
+    const beatB = beats[index + 1] || '';
+    const cleanA = beatA.replace(/^Scene\s*\d+\s*[:\-–—]?\s*/i, '').trim();
+    const cleanB = beatB.replace(/^Scene\s*\d+\s*[:\-–—]?\s*/i, '').trim();
+    const mergedBeat = `Scene ${index + 1}: ${cleanA}${cleanB ? ` + ${cleanB}` : ''}`;
+
+    const nextBeats = [
+      ...beats.slice(0, index),
+      mergedBeat,
+      ...beats.slice(index + 2),
+    ];
+
+    const basePlans = scenePlans.length > 0 ? scenePlans : _syncPlanArray(beats, []);
+    const planA = basePlans[index] || { scene_number: index + 1, beat: beatA, source_scene_numbers: [index + 1] };
+    const planB = basePlans[index + 1] || { scene_number: index + 2, beat: beatB, source_scene_numbers: [index + 2] };
+    const combinedDlg = [planA.dialogue_slice, planB.dialogue_slice].filter(Boolean).join('\n');
+    const combinedSources = Array.from(
+      new Set([...(planA.source_scene_numbers || [index + 1]), ...(planB.source_scene_numbers || [index + 2])])
+    );
+
+    const aLinesCount = (planA.dialogue_slice || '').split(/\r?\n/).filter((l) => l.trim()).length;
+    let mergedSfx = planA.sfx_prompt || planB.sfx_prompt || null;
+    let mergedTiming = planA.sfx_timing || planB.sfx_timing || null;
+    if (!planA.sfx_prompt && planB.sfx_prompt && aLinesCount > 0) {
+      mergedTiming = {
+        mode: 'between',
+        after_turn_index: Math.max(0, aLinesCount - 1),
+        gap_sec: 1.0,
+        insert_pause: true,
+        volume: 0.85,
+      };
+    }
+
+    const mergedPlan: ScenePlanItem = {
+      ...planA,
+      beat: mergedBeat,
+      pace_action: 'merged',
+      source_scene_numbers: combinedSources,
+      pace_reason: 'Merged two static consecutive shots sharing the same setting in Checkpoint 1.',
+      dialogue_slice: combinedDlg,
+      sfx_prompt: mergedSfx,
+      sfx_timing: mergedTiming,
+    };
+
+    const nextPlans = [
+      ...basePlans.slice(0, index),
+      mergedPlan,
+      ...basePlans.slice(index + 2),
+    ];
+    setBeats(nextBeats);
+    setScenePlans(_syncPlanArray(nextBeats, nextPlans));
+  };
+
+  const buildSyncedOutlineData = () => {
+    if (!outline) return undefined;
+    const syncedPlans = scenePlans.length > 0 ? _syncPlanArray(beats, scenePlans) : undefined;
+    const splitSources = new Set<number>();
+    let mergedCount = 0;
+    const notes: string[] = [];
+    (syncedPlans || []).forEach((p) => {
+      if (p.pace_action === 'split') {
+        (p.source_scene_numbers || [p.scene_number]).forEach((n) => splitSources.add(n));
+      } else if (p.pace_action === 'merged') {
+        mergedCount += 1;
+      }
+      if (p.pace_reason && !notes.includes(p.pace_reason)) {
+        notes.push(p.pace_reason);
+      }
+    });
+    return {
+      ...outline,
+      narrative_beats: beats,
+      primary_setting: primarySetting,
+      ...(syncedPlans
+        ? {
+            scene_plans: syncedPlans,
+            optimization_summary: {
+              original_scene_count: outline.optimization_summary?.original_scene_count ?? beats.length,
+              optimized_scene_count: beats.length,
+              split_count: splitSources.size,
+              merged_count: mergedCount,
+              notes,
+            },
+          }
+        : {}),
+    };
   };
 
   const handleSaveOutline = async () => {
@@ -183,11 +373,7 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
     try {
       setIsSavingOutline(true);
       await api.updateEpisode(episode.id, {
-        outline_data: {
-          ...outline,
-          narrative_beats: beats,
-          primary_setting: primarySetting
-        }
+        outline_data: buildSyncedOutlineData()
       });
       onRefresh();
     } catch (err) {
@@ -202,13 +388,9 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
       setIsApproving(true);
       setActionError(null);
       if (outline) {
-        // Save current beats & primary setting first
+        // Save current beats, visual shot plans & primary setting first
         await api.updateEpisode(episode.id, {
-          outline_data: {
-            ...outline,
-            narrative_beats: beats,
-            primary_setting: primarySetting
-          }
+          outline_data: buildSyncedOutlineData()
         });
       }
       const updated = await api.approveOutline(episode.id, mode);
@@ -370,28 +552,52 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
                 </div>
 
                 {injectedJsonText.trim() && !jsonError && (
-                  <button
-                    type="button"
-                    onClick={handleDirectImport}
-                    disabled={isImportingDirect || isGenerating}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition disabled:opacity-50 cursor-pointer"
-                    title="Directly create scenes in database, auto-synthesizing all missing visual prompts and settings (0 LLM tokens)"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>{isImportingDirect ? 'Importing Directly...' : 'Direct Import (Bypass AI)'}</span>
-                  </button>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <label
+                      className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700"
+                      title="Optionally use LLM analysis on raw JSON during Direct Import for semantic shot splitting/merging"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={useAiPacingOnImport}
+                        onChange={(e) => setUseAiPacingOnImport(e.target.checked)}
+                        className="accent-cyan-500 rounded"
+                      />
+                      <span>Use AI Pacing</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleDirectImport}
+                      disabled={isImportingDirect || isGenerating}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition disabled:opacity-50 cursor-pointer"
+                      title={
+                        useAiPacingOnImport
+                          ? 'Run AI visual shot split/merge and create scenes directly'
+                          : 'Directly create scenes with deterministic visual split/merge (0 LLM tokens)'
+                      }
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>
+                        {isImportingDirect
+                          ? 'Importing...'
+                          : useAiPacingOnImport
+                            ? 'Import w/ AI Split & Merge'
+                            : 'Direct Import (Bypass AI)'}
+                      </span>
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
           )}
         </div>
 
-        {/* Scene Count Controls & Run Button */}
+        {/* Scene Count Controls, Smart Pacing Toggle & Run Button */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
               <Sliders className="w-3.5 h-3.5 text-cyan-400" />
-              Target Scenes:
+              {smartPace ? 'Target Scenes (Guideline):' : 'Target Scenes (Strict):'}
             </span>
             <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-1">
               {[3, 5, 7, 10].map((num) => (
@@ -430,6 +636,20 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
                 </button>
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setSmartPace(!smartPace)}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition cursor-pointer ${
+                smartPace
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+              title="Automatically split multi-shot scenes (e.g., sofa talk -> doorbell/open door) and merge static consecutive scenes sharing the same background"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span>Smart Split &amp; Merge: {smartPace ? 'ON' : 'OFF'}</span>
+            </button>
           </div>
 
           <button
@@ -441,7 +661,9 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
             <span>
               {isGenerating
                 ? (injectedJsonText.trim() ? "Smart Orchestrating with Script..." : "Synthesizing Outline...")
-                : (injectedJsonText.trim() ? `Smart Orchestrate with JSON (${targetScenes} Scenes)` : `Run Orchestrator (${targetScenes} Scenes)`)}
+                : (injectedJsonText.trim()
+                    ? `Smart Orchestrate JSON (${smartPace ? '~' : ''}${targetScenes} Scenes)`
+                    : `Run Orchestrator (${smartPace ? '~' : ''}${targetScenes} Scenes)`)}
             </span>
           </button>
         </div>
@@ -521,29 +743,104 @@ export const OrchestratorView: React.FC<OrchestratorViewProps> = ({
                 </button>
               </div>
 
-              <div className="space-y-2.5">
-                {beats.map((beat, idx) => (
-                  <div key={idx} className="flex items-start gap-2.5 bg-slate-900/60 p-2.5 rounded-xl border border-slate-800 text-xs text-slate-300 group hover:border-slate-700 transition">
-                    <span className="w-6 h-6 rounded-full bg-cyan-500/20 text-cyan-400 flex items-center justify-center font-mono font-bold text-[11px] shrink-0 mt-1">
-                      {idx + 1}
+              {outline.optimization_summary &&
+                (outline.optimization_summary.split_count > 0 ||
+                  outline.optimization_summary.merged_count > 0 ||
+                  outline.optimization_summary.original_scene_count !== beats.length) && (
+                <div className="mb-3 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-1">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <Wand2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>
+                      Visual Shot Pacing Applied: {outline.optimization_summary.original_scene_count} input → {beats.length} slides
+                      {' '}({outline.optimization_summary.split_count} split, {outline.optimization_summary.merged_count} merged)
                     </span>
-                    <textarea
-                      value={beat}
-                      onChange={(e) => handleBeatChange(idx, e.target.value)}
-                      rows={2}
-                      className="flex-1 bg-transparent text-xs text-slate-200 border border-transparent hover:border-slate-750 focus:border-cyan-500/50 focus:bg-slate-950/60 rounded-lg p-1.5 focus:outline-none transition resize-y font-normal leading-relaxed"
-                      placeholder={`Scene ${idx + 1} description...`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveBeat(idx)}
-                      className="opacity-40 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition"
-                      title="Delete this scene beat"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
                   </div>
-                ))}
+                  {outline.optimization_summary.notes?.length > 0 && (
+                    <ul className="list-disc list-inside text-[11px] text-amber-200/80 pl-1 space-y-0.5">
+                      {outline.optimization_summary.notes.slice(0, 5).map((note, nIdx) => (
+                        <li key={nIdx}>{note}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                {beats.map((beat, idx) => {
+                  const plan = scenePlans[idx];
+                  const actionTag = plan?.pace_action;
+                  return (
+                    <div key={idx} className="bg-slate-900/60 p-2.5 rounded-xl border border-slate-800 text-xs text-slate-300 group hover:border-slate-700 transition space-y-1.5">
+                      <div className="flex items-start gap-2.5">
+                        <span className="w-6 h-6 rounded-full bg-cyan-500/20 text-cyan-400 flex items-center justify-center font-mono font-bold text-[11px] shrink-0 mt-1">
+                          {idx + 1}
+                        </span>
+                        <div className="flex-1 space-y-1">
+                          {(actionTag === 'split' || actionTag === 'merged' || plan?.location_anchor) && (
+                            <div className="flex flex-wrap items-center gap-1.5 px-1">
+                              {actionTag === 'split' && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 uppercase">
+                                  SPLIT SHOT
+                                </span>
+                              )}
+                              {actionTag === 'merged' && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 uppercase">
+                                  MERGED STATIC
+                                </span>
+                              )}
+                              {plan?.location_anchor && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700 flex items-center gap-1">
+                                  <MapPin className="w-2.5 h-2.5" />
+                                  {plan.location_anchor}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <textarea
+                            value={beat}
+                            onChange={(e) => handleBeatChange(idx, e.target.value)}
+                            rows={2}
+                            className="w-full bg-transparent text-xs text-slate-200 border border-transparent hover:border-slate-750 focus:border-cyan-500/50 focus:bg-slate-950/60 rounded-lg p-1.5 focus:outline-none transition resize-y font-normal leading-relaxed"
+                            placeholder={`Scene ${idx + 1} description...`}
+                          />
+                          {plan?.pace_reason && (
+                            <p className="text-[10px] text-slate-400 px-1.5 italic">
+                              {plan.pace_reason}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSplitBeat(idx)}
+                            className="opacity-50 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-amber-500/20 text-slate-400 hover:text-amber-300 transition"
+                            title="Manually split this scene into 2 separate shots"
+                          >
+                            <Scissors className="w-3.5 h-3.5" />
+                          </button>
+                          {idx < beats.length - 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleMergeBeatWithNext(idx)}
+                              className="opacity-50 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-violet-500/20 text-slate-400 hover:text-violet-300 transition"
+                              title="Merge this scene with the next scene (same static background)"
+                            >
+                              <GitMerge className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveBeat(idx)}
+                            className="opacity-40 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition"
+                            title="Delete this scene beat"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
 
                 {beats.length === 0 && (
                   <div className="text-center py-6 border border-dashed border-slate-800 rounded-xl text-slate-500 text-xs">

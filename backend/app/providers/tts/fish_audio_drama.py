@@ -142,7 +142,12 @@ class FishAudioDrama3Provider(BaseTTSProvider):
             turns = [(0, script, "speech")]
 
         turn_meta = [
-            {"slot": slot, "bubble_type": b_type, "text": clean_dialogue_display_text(text)}
+            {
+                "slot": slot,
+                "bubble_type": b_type,
+                "text": clean_dialogue_display_text(text),
+                "raw_text": text,
+            }
             for slot, text, b_type in turns
         ]
         turn_pause = 0.30

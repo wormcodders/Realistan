@@ -12,6 +12,7 @@ import {
   EyeOff,
   Lock,
   Settings,
+  Trash2,
 } from 'lucide-react';
 import { StorageSettingsStatus, DatabaseMigrateResult } from '../types';
 import { api } from '../api/client';
@@ -32,7 +33,7 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
   const [status, setStatus] = useState<StorageSettingsStatus | null>(storageStatus);
   const [databaseMode, setDatabaseMode] = useState<'local' | 'supabase'>('local');
   const [supabaseUrl, setSupabaseUrl] = useState('');
-  const [mediaStorageMode, setMediaStorageMode] = useState<'local' | 'catbox'>('local');
+  const [mediaStorageMode, setMediaStorageMode] = useState<'local' | 'local_catbox' | 'catbox'>('local');
   const [catboxUserhash, setCatboxUserhash] = useState('');
   const [adminKey, setAdminKey] = useState('');
   const [showSupabaseUrl, setShowSupabaseUrl] = useState(false);
@@ -43,8 +44,10 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
 
   const [testingDb, setTestingDb] = useState(false);
   const [testingCatbox, setTestingCatbox] = useState(false);
+  const [syncingCatbox, setSyncingCatbox] = useState(false);
   const [saving, setSaving] = useState(false);
   const [migrating, setMigrating] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [migrateResult, setMigrateResult] = useState<DatabaseMigrateResult | null>(null);
@@ -151,28 +154,40 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
       setFeedback({ type: 'error', message: 'Supabase PostgreSQL URL is required for Supabase mode.' });
       return;
     }
-    if (mediaStorageMode === 'catbox' && !hasSavedOrEnteredHash) {
+    if ((mediaStorageMode === 'catbox' || mediaStorageMode === 'local_catbox') && !hasSavedOrEnteredHash) {
       setFeedback({
         type: 'error',
-        message: 'CATBOX_USERHASH is mandatory when Catbox.moe media storage is enabled.',
+        message: 'CATBOX_USERHASH is mandatory when Catbox.moe cloud storage or mirror sync is enabled.',
       });
       return;
     }
     setSaving(true);
     try {
+      const enteredHash = catboxUserhash.trim() || undefined;
       const updated = await api.updateStorageSettings({
         database_mode: databaseMode,
         supabase_db_url: supabaseUrl.trim() || undefined,
         media_storage_mode: mediaStorageMode,
-        catbox_userhash: catboxUserhash.trim() || undefined,
+        catbox_userhash: enteredHash,
         admin_key: adminKey.trim() || undefined,
       });
       setStatus(updated);
       setSupabaseUrl('');
       setCatboxUserhash('');
+      let syncNote = '';
+      if (updated.media_storage_mode === 'local_catbox' && !updated.on_render) {
+        const syncRes = await api.syncLocalMediaToCatbox({
+          catbox_userhash: enteredHash,
+          admin_key: adminKey.trim() || undefined,
+        });
+        syncNote =
+          syncRes.uploaded_files > 0
+            ? ` Replicated ${syncRes.uploaded_files} existing local file(s) to Catbox (${syncRes.updated_references} DB link(s) updated).`
+            : ` All ${syncRes.already_remote} remote asset(s) already synced.`;
+      }
       setFeedback({
         type: 'success',
-        message: `Saved! Active DB: ${updated.database_mode} (${updated.dialect}) · Media: ${updated.media_storage_mode}.`,
+        message: `Saved! Active DB: ${updated.database_mode} (${updated.dialect}) · Media: ${updated.media_storage_mode}.${syncNote}`,
       });
       onRefresh();
     } catch (err: any) {
@@ -231,6 +246,52 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
     }
   };
 
+  const handleCleanupStorage = async () => {
+    setCleaning(true);
+    setFeedback(null);
+    try {
+      const res = await api.cleanupStorage({
+        includeLocalSqliteRefs: true,
+        clearTemp: true,
+        adminKey: adminKey.trim() || undefined,
+      });
+      setFeedback({
+        type: 'success',
+        message: `Cleaned ${res.removed_media_files} orphan media file(s), ${res.removed_sfx_files} old/duplicate SFX file(s), and ${res.removed_temp_files} temp file(s) (${res.freed_mb} MB freed; retained ${res.retained_referenced_files} active/backup references).`,
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.response?.data?.detail || err?.message || 'Storage cleanup failed.',
+      });
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const handleSyncCatbox = async () => {
+    setSyncingCatbox(true);
+    setFeedback(null);
+    try {
+      const res = await api.syncLocalMediaToCatbox({
+        catbox_userhash: catboxUserhash.trim() || undefined,
+        admin_key: adminKey.trim() || undefined,
+      });
+      setFeedback({
+        type: 'success',
+        message: `Synced Local → Catbox: uploaded ${res.uploaded_files} file(s), updated ${res.updated_references} DB link(s), ${res.already_remote} already mirrored (skipped ${res.skipped_missing} missing).`,
+      });
+      onRefresh();
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.response?.data?.detail || err?.message || 'Catbox mirror sync failed.',
+      });
+    } finally {
+      setSyncingCatbox(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
       <div className="bg-[#121826] border border-slate-800 rounded-2xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
@@ -275,19 +336,33 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
               <span className="text-slate-400">Media:</span>
               <span
                 className={`font-semibold ${
-                  status.media_storage_mode === 'catbox'
+                  status.media_storage_mode === 'catbox' || status.media_storage_mode === 'local_catbox'
                     ? status.catbox_ready
                       ? 'text-emerald-400'
                       : 'text-amber-400'
                     : 'text-slate-200'
                 }`}
               >
-                {status.media_storage_mode === 'catbox'
+                {status.media_storage_mode === 'local_catbox'
                   ? status.catbox_ready
-                    ? 'Catbox.moe Cloud'
-                    : 'Catbox.moe (Userhash Required!)'
-                  : 'Local Disk'}
+                    ? 'Local + Catbox Mirror Sync'
+                    : 'Local + Catbox (Userhash Required!)'
+                  : status.media_storage_mode === 'catbox'
+                    ? status.catbox_ready
+                      ? 'Catbox.moe Cloud'
+                      : 'Catbox.moe (Userhash Required!)'
+                    : 'Local Disk'}
               </span>
+              <button
+                type="button"
+                onClick={handleCleanupStorage}
+                disabled={cleaning}
+                title="Remove stale temp files, unreferenced dev media, and duplicate SFX files (keeps current + 1 previous per scene & 1 latest per SFX kind)"
+                className="ml-auto px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-500/15 border border-slate-700 hover:border-rose-500/35 text-[11px] font-medium text-slate-300 hover:text-rose-200 transition flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Trash2 className={`w-3.5 h-3.5 ${cleaning ? 'animate-pulse text-rose-300' : 'text-rose-400'}`} />
+                <span>{cleaning ? 'Cleaning...' : 'Clean Cache & Dev Files'}</span>
+              </button>
             </div>
           )}
 
@@ -402,18 +477,30 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
                 <Cloud className="w-4 h-4 text-indigo-400" />
                 <h3 className="text-sm font-bold text-white">Media Storage (Images, Audio, Video)</h3>
               </div>
-              <button
-                type="button"
-                onClick={handleTestCatbox}
-                disabled={testingCatbox}
-                className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${testingCatbox ? 'animate-spin' : ''}`} />
-                <span>Test Catbox</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSyncCatbox}
+                  disabled={syncingCatbox}
+                  title="Upload all un-mirrored local active & 1+1 backup files to Catbox.moe while keeping local copies intact"
+                  className="px-3 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-xs font-medium text-indigo-300 transition flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Cloud className={`w-3.5 h-3.5 ${syncingCatbox ? 'animate-pulse' : ''}`} />
+                  <span>{syncingCatbox ? 'Syncing...' : 'Sync Local → Catbox'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestCatbox}
+                  disabled={testingCatbox}
+                  className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingCatbox ? 'animate-spin' : ''}`} />
+                  <span>Test Catbox</span>
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <button
                 type="button"
                 onClick={() => setMediaStorageMode('local')}
@@ -425,9 +512,25 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
               >
                 <div className="flex items-center gap-2 font-semibold text-xs">
                   <HardDrive className="w-4 h-4 text-slate-300" />
-                  <span>Local Disk</span>
+                  <span>Local Only</span>
                 </div>
-                <div className="text-[11px] text-slate-400 mt-1">Fast local dev inside storage/media</div>
+                <div className="text-[11px] text-slate-400 mt-1">Only local disk (no cloud sync)</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMediaStorageMode('local_catbox')}
+                className={`p-3 rounded-xl border text-left transition ${
+                  mediaStorageMode === 'local_catbox'
+                    ? 'bg-emerald-500/15 border-emerald-500/50 text-white'
+                    : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold text-xs">
+                  <ArrowLeftRight className="w-4 h-4 text-emerald-400" />
+                  <span>Local + Catbox Mirror</span>
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1">Keep 1+1 locally & sync to Render</div>
               </button>
 
               <button
@@ -441,16 +544,16 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
               >
                 <div className="flex items-center gap-2 font-semibold text-xs">
                   <Cloud className="w-4 h-4 text-indigo-400" />
-                  <span>Catbox.moe Cloud</span>
+                  <span>Catbox Cloud Only</span>
                 </div>
-                <div className="text-[11px] text-slate-400 mt-1">Survives Render container restarts</div>
+                <div className="text-[11px] text-slate-400 mt-1">Render-only (deletes staging)</div>
               </button>
             </div>
 
             <div className="space-y-1.5 pt-1">
               <div className="flex items-center justify-between">
                 <label className="block text-xs font-medium text-slate-300">
-                  Catbox Userhash {mediaStorageMode === 'catbox' && <span className="text-amber-400">(Mandatory)</span>}
+                  Catbox Userhash {(mediaStorageMode === 'catbox' || mediaStorageMode === 'local_catbox') && <span className="text-amber-400">(Mandatory)</span>}
                 </label>
                 {status?.has_catbox_userhash && (
                   <span className="text-[11px] text-emerald-400 font-mono">
@@ -526,6 +629,7 @@ export const StorageSettingsModal: React.FC<StorageSettingsModalProps> = ({
             {migrateResult && (
               <div className="text-[11px] bg-slate-950/80 border border-slate-800 rounded-lg p-3 grid grid-cols-3 gap-2 text-slate-300">
                 <div>Episodes: <strong className="text-white">{migrateResult.counts.episodes}</strong></div>
+                <div>Global Cast: <strong className="text-white">{migrateResult.counts.global_characters ?? 0}</strong></div>
                 <div>Characters: <strong className="text-white">{migrateResult.counts.characters}</strong></div>
                 <div>Scenes: <strong className="text-white">{migrateResult.counts.scenes}</strong></div>
                 <div>Modules: <strong className="text-white">{migrateResult.counts.provider_modules}</strong></div>

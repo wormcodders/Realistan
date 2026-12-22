@@ -33,6 +33,7 @@ class BaseTTSProvider(ABC):
         speaker_transcripts: Optional[Dict[int, str]] = None,
         speaker_genders: Optional[Dict[int, str]] = None,  # {0: "Indian Woman", 1: "Indian Man"}
         speaker_names: Optional[Dict[int, str]] = None,
+        speaker_voice_ids: Optional[Dict[int, str]] = None,  # {0: "fish_voice_id", ...}
         director_note: str = "",
         session: Any = None,
         **kwargs

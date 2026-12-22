@@ -1,19 +1,28 @@
 import React, { useState, useEffect } from 'react';
-import { Sparkles, Image as ImageIcon, Mic, Volume2, CheckCircle2, RefreshCw, Upload, Film, ArrowRight, ShieldCheck, MessageSquare, ArrowLeftRight, Move, Gauge, Edit3, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Sparkles, Image as ImageIcon, Mic, CheckCircle2, RefreshCw, Upload, Film, ArrowRight, MessageSquare, ArrowLeftRight, Move, Gauge, Edit3, ChevronLeft, ChevronRight, Undo2 } from 'lucide-react';
 import { Episode, Scene, Character } from '../types';
 import { api } from '../api/client';
 import { BubbleEditorModal } from './BubbleEditorModal';
 import { ImagePromptEditModal } from './ImagePromptEditModal';
+import { SfxProvisioningPanel } from './SfxProvisioningPanel';
+import { repairMissingTagBrackets } from '../utils/dialogueTags';
 
 function isNarratorDialogueLine(line: string): boolean {
   const trimmed = line.trim();
   return /^(?:NARRATOR|NARRATION|VOICEOVER)\s*[:\-]/i.test(trimmed) || /\[(?:narration|narrator|voiceover)\]/i.test(trimmed);
 }
 
+function stripLeadingVoicePrefix(body: string, label: string): string {
+  if (!label) return body;
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return body.replace(new RegExp(`^\\(${escaped}\\)\\s*:\\s*`, 'i'), '').trim();
+}
+
 function formatOpenRouterPreview(
   dialogue: string,
   characters: Character[],
-  narratorVoice: string = 'Man Voice'
+  narratorVoice: string = 'Man Voice',
+  narratorVoiceId: string = ''
 ): string {
   if (!dialogue) return '';
   return dialogue
@@ -23,22 +32,32 @@ function formatOpenRouterPreview(
     .map(line => {
       const narrM = line.match(/^(?:NARRATOR|NARRATION|VOICEOVER)\s*[:\-]\s*(.*)$/i);
       if (narrM) {
-        const body = narrM[1].trim();
-        const voiceLabel = (narratorVoice || '').trim() || 'Man Voice';
-        return `${voiceLabel} : ${body}`;
+        const body = repairMissingTagBrackets(narrM[1].trim());
+        const voiceLabel = ((narratorVoice || '').trim() || 'Man Voice').toLowerCase();
+        const pinnedNarrId = (narratorVoiceId || '').trim();
+        if (pinnedNarrId) {
+          const cleanBody = stripLeadingVoicePrefix(body, voiceLabel);
+          return `[Voice ID: ${pinnedNarrId.slice(0, 8)}...] ${cleanBody}`;
+        }
+        return `(${voiceLabel}) : ${body}`;
       }
       const m = line.match(/^S(\d+):\s*(.*)$/);
       if (m) {
         const slot = parseInt(m[1], 10);
-        const body = m[2].trim();
+        const body = repairMissingTagBrackets(m[2].trim());
         const char = characters.find(c => c.speaker_slot === slot);
-        const label = (char?.gender && char.gender.trim()) || char?.name || `Speaker S${slot}`;
-        if (new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:`, 'i').test(body)) {
+        const label = ((char?.gender && char.gender.trim()) || char?.name || `Speaker S${slot}`).toLowerCase();
+        const pinnedVoiceId = (char?.voice_id || '').trim();
+        if (pinnedVoiceId) {
+          const cleanBody = stripLeadingVoicePrefix(body, label);
+          return `[Voice ID: ${pinnedVoiceId.slice(0, 8)}...] ${cleanBody}`;
+        }
+        if (new RegExp(`^\\(${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)\\s*:`, 'i').test(body)) {
           return body;
         }
-        return `${label} : ${body}`;
+        return `(${label}) : ${body}`;
       }
-      return line;
+      return repairMissingTagBrackets(line);
     })
     .join('\n');
 }
@@ -233,15 +252,69 @@ export const MediaStudioView: React.FC<MediaStudioViewProps> = ({
     }
   };
 
-  const handleGenerateSfx = async (sceneId: string) => {
+  const handleRealignTimings = async (sceneId: string) => {
+    try {
+      setPaceAdjusting(prev => ({ ...prev, [sceneId]: true }));
+      await api.realignSceneTimings(sceneId);
+      onRefresh();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setPaceAdjusting(prev => ({ ...prev, [sceneId]: false }));
+    }
+  };
+
+  const handleGenerateSfx = async (sceneId: string, prompt?: string, duration?: number, forceRegenerate?: boolean) => {
     try {
       setLoadingScenes(prev => ({ ...prev, [sceneId]: { ...prev[sceneId], sfx: true } }));
-      await api.generateSceneSfx(sceneId);
+      await api.generateSceneSfx(
+        sceneId,
+        prompt !== undefined ? { prompt, duration, force_regenerate: Boolean(forceRegenerate) } : undefined
+      );
       onRefresh();
     } catch (err) {
       console.error(err);
     } finally {
       setLoadingScenes(prev => ({ ...prev, [sceneId]: { ...prev[sceneId], sfx: false } }));
+    }
+  };
+
+  const handleRestorePreviousImage = async (sceneId: string) => {
+    try {
+      setLoadingScenes(prev => ({ ...prev, [sceneId]: { ...prev[sceneId], img: true } }));
+      await api.restorePreviousSceneImage(sceneId);
+      onRefresh();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingScenes(prev => ({ ...prev, [sceneId]: { ...prev[sceneId], img: false } }));
+    }
+  };
+
+  const handleRestorePreviousVoice = async (sceneId: string) => {
+    try {
+      setLoadingScenes(prev => ({ ...prev, [sceneId]: { ...prev[sceneId], voice: true } }));
+      await api.restorePreviousSceneVoice(sceneId);
+      onRefresh();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingScenes(prev => ({ ...prev, [sceneId]: { ...prev[sceneId], voice: false } }));
+    }
+  };
+
+  const handleUpdateSfxFields = async (sceneId: string, patch: Partial<Scene>) => {
+    setScenes(prev => prev.map(s => (s.id === sceneId ? { ...s, ...patch } : s)));
+    const sc = episode.scenes.find(s => s.id === sceneId);
+    if (sc) {
+      Object.assign(sc, patch);
+    }
+    try {
+      await api.updateScene(sceneId, patch);
+      onRefresh();
+    } catch (err) {
+      console.error('Failed to update scene SFX settings:', err);
+      onRefresh();
     }
   };
 
@@ -411,7 +484,7 @@ export const MediaStudioView: React.FC<MediaStudioViewProps> = ({
                   {scene.image_url ? (
                     <>
                       <img
-                        src={`${api.getMediaUrl(scene.image_url)}?v=${refreshKey}`}
+                        src={api.appendCacheBust(api.getMediaUrl(scene.image_url), refreshKey)}
                         alt={`Scene ${scene.scene_number}`}
                         className="w-full h-full object-cover"
                       />
@@ -487,6 +560,19 @@ export const MediaStudioView: React.FC<MediaStudioViewProps> = ({
                     />
                   </label>
                 </div>
+
+                {(scene.previous_image_url || scene.previous_raw_image_url) && (
+                  <button
+                    type="button"
+                    onClick={() => handleRestorePreviousImage(scene.id)}
+                    disabled={loading.img}
+                    title="Swap back to the retained previous image backup"
+                    className="w-full max-w-[240px] mt-1.5 flex items-center justify-center gap-1.5 py-1 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-cyan-300 text-[10px] font-medium transition disabled:opacity-50 cursor-pointer"
+                  >
+                    <Undo2 className="w-3 h-3 text-cyan-400" />
+                    <span>Restore Previous Image</span>
+                  </button>
+                )}
 
                 {/* Speech Bubble Controls (only shown when slide has character speech/thought dialogue) */}
                 {scene.image_url && hasCharacterBubbleLines && (
@@ -614,19 +700,66 @@ export const MediaStudioView: React.FC<MediaStudioViewProps> = ({
                         <span className="text-slate-400 uppercase font-sans font-bold tracking-wider mr-1.5">
                           OpenRouter Input:
                         </span>
-                        {formatOpenRouterPreview(scene.dialogue, episode.characters || [], episode.narrator_voice || 'Man Voice')}
+                        {formatOpenRouterPreview(scene.dialogue, episode.characters || [], episode.narrator_voice || 'Man Voice', episode.narrator_voice_id || '')}
                       </div>
-                      {scene.audio_turn_timings && scene.audio_turn_timings.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {scene.audio_turn_timings.map((t, tIdx) => (
-                            <span
-                              key={tIdx}
-                              className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-slate-300"
-                              title={t.text}
-                            >
-                              T{t.turn_index + 1} · {t.bubble_type} ({t.start_sec.toFixed(1)}s–{t.end_sec.toFixed(1)}s)
-                            </span>
-                          ))}
+                      {((scene.audio_turn_timings && scene.audio_turn_timings.length > 0) || Boolean(scene.audio_url)) && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                Extracted Bubble Sync Windows
+                                {scene.audio_turn_timings && scene.audio_turn_timings.length > 0
+                                  ? ` (${scene.audio_turn_timings.length} turns)`
+                                  : ' (not extracted yet)'}
+                              </span>
+                              {scene.audio_turn_timings && scene.audio_turn_timings.length > 0 && (
+                                <span
+                                  className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                    scene.audio_turn_timings.some((t) => t.timing_source === 'openrouter_words')
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-slate-800/80 text-slate-400 border-slate-700'
+                                  }`}
+                                  title={
+                                    scene.audio_turn_timings.some((t) => t.timing_source === 'openrouter_words')
+                                      ? 'Word-level timestamps returned directly by OpenRouter Fish Audio API'
+                                      : 'Timestamps estimated locally via expression-aware acoustic alignment (Render Voice to fetch OpenRouter word timestamps)'
+                                  }
+                                >
+                                  {scene.audio_turn_timings.some((t) => t.timing_source === 'openrouter_words')
+                                    ? 'OpenRouter API Words'
+                                    : 'Local Acoustic DP'}
+                                </span>
+                              )}
+                            </div>
+                            {scene.audio_url && (
+                              <button
+                                type="button"
+                                onClick={() => handleRealignTimings(scene.id)}
+                                disabled={Boolean(paceAdjusting[scene.id] || loading.voice)}
+                                className="text-[10px] font-semibold px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 transition disabled:opacity-40 cursor-pointer"
+                                title="Extract or re-sync bubble timestamps locally using speech expressions ([giggle]/[laughs]) and speaker switches without spending TTS tokens"
+                              >
+                                {paceAdjusting[scene.id]
+                                  ? 'Syncing...'
+                                  : scene.audio_turn_timings && scene.audio_turn_timings.length > 0
+                                    ? 'Re-sync Timings'
+                                    : 'Extract Timings'}
+                              </button>
+                            )}
+                          </div>
+                          {scene.audio_turn_timings && scene.audio_turn_timings.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {scene.audio_turn_timings.map((t, tIdx) => (
+                                <span
+                                  key={tIdx}
+                                  className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-slate-300"
+                                  title={`${t.raw_text || t.text}${t.word_timings?.length ? ` • ${t.word_timings.length} word timestamps` : ''}`}
+                                >
+                                  T{t.turn_index + 1} · {t.bubble_type} ({t.start_sec.toFixed(1)}s–{t.end_sec.toFixed(1)}s)
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                       {isNarrationOnly && (
@@ -693,73 +826,31 @@ export const MediaStudioView: React.FC<MediaStudioViewProps> = ({
                           : (scene.audio_url ? 'Regen' : 'Synthesize')}
                       </span>
                     </button>
+
+                    {scene.previous_audio_url && (
+                      <button
+                        type="button"
+                        onClick={() => handleRestorePreviousVoice(scene.id)}
+                        disabled={loading.voice || paceAdjusting[scene.id]}
+                        title="Swap back to the retained previous speech take"
+                        className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-cyan-300 text-xs font-medium transition disabled:opacity-50 flex-shrink-0 cursor-pointer"
+                      >
+                        <Undo2 className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Prev</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Sound Effect (SFX) Card with Cached Indicator */}
-                <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Volume2 className="w-4 h-4 text-amber-400" />
-                      <span className="text-xs font-bold text-white">
-                        Sound Effect (Stable Audio 3)
-                      </span>
-                      {scene.sfx_audio_url && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-400 border border-cyan-500/20 flex items-center gap-1">
-                          <ShieldCheck className="w-3 h-3" /> 0-Token Cache
-                        </span>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => handleToggleApproval(scene.id, 'sfx_approved', scene.sfx_approved)}
-                      className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-semibold transition cursor-pointer ${
-                        scene.sfx_approved
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm'
-                          : 'bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 border border-slate-700'
-                      }`}
-                    >
-                      <CheckCircle2 className={`w-3 h-3 ${scene.sfx_approved ? 'text-emerald-400' : 'text-slate-400'}`} />
-                      <span>{scene.sfx_approved ? 'Approved' : 'Approve'}</span>
-                    </button>
-                  </div>
-
-                  {scene.sfx_prompt ? (
-                    <>
-                      <div className="flex items-center justify-between text-xs text-slate-400 bg-slate-950/40 p-2.5 rounded-lg border border-slate-800/80">
-                        <span className="italic">"{scene.sfx_prompt}"</span>
-                        <span className="text-amber-400 font-mono font-semibold">{scene.sfx_duration || 3.0}s</span>
-                      </div>
-
-                      <div className="flex items-center gap-3">
-                        {scene.sfx_audio_url ? (
-                          <audio
-                            controls
-                            src={api.getMediaUrl(scene.sfx_audio_url)}
-                            className="flex-1 h-8 rounded-lg"
-                          />
-                        ) : (
-                          <div className="flex-1 text-xs text-slate-500 italic">No SFX rendered yet</div>
-                        )}
-
-                        <button
-                          onClick={() => handleGenerateSfx(scene.id)}
-                          disabled={loading.sfx}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-400 text-xs font-semibold transition disabled:opacity-50"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${loading.sfx ? 'animate-spin' : ''}`} />
-                          <span>{scene.sfx_audio_url ? 'Regen' : 'Render SFX'}</span>
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950/40 border border-slate-800/80 text-xs text-slate-500">
-                      <span className="italic">No SFX requested for this scene (Clean dialogue moment)</span>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Silent SFX</span>
-                    </div>
-                  )}
-                </div>
+                {/* Sound Effect (SFX) Provisioning & Timeline Placement */}
+                <SfxProvisioningPanel
+                  scene={scene}
+                  characters={episode.characters || []}
+                  isGenerating={Boolean(loading.sfx)}
+                  onGenerateSfx={handleGenerateSfx}
+                  onUpdateScene={handleUpdateSfxFields}
+                  onToggleApproval={(id, val) => handleToggleApproval(id, 'sfx_approved', val)}
+                />
 
                 {/* Prompt Review */}
                 <div

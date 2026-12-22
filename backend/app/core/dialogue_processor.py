@@ -106,14 +106,53 @@ def resolve_character_gender(character: Any) -> str:
 
     return name.strip() or "Speaker"
 
+_TAG_CONNECTOR_WORDS = {"and", "or", "with", "in", "of", "the", "a", "an", "to", "for", "at", "but"}
+
+
+def _heal_outside_brackets(match: re.Match) -> str:
+    if match.group(1) is not None:
+        return match.group(1)
+    return f"{match.group(2)}[{match.group(3)}]"
+
+
+def _split_comma_bracket_tags(match: re.Match) -> str:
+    inner = match.group(1).strip()
+    if "," not in inner:
+        return match.group(0)
+    parts = [p.strip() for p in inner.split(",")]
+    if not all(parts):
+        return match.group(0)
+    for part in parts:
+        words = re.findall(r"[a-zA-Z_]+", part.lower())
+        if not words or len(words) > 3 or any(w in _TAG_CONNECTOR_WORDS for w in words):
+            return match.group(0)
+    return " ".join(f"[{p}]" for p in parts)
+
+
 def repair_missing_tag_brackets(text: str) -> str:
     """
-    Auto-heals missing opening '[' brackets for emotion and delivery tags
-    (e.g., 'confident]' -> '[confident]', 'whisper]' -> '[whisper]', 'thought]' -> '[thought]').
+    Repairs malformed emotion/expression brackets while formatting stacked tags cleanly:
+    1. Heals malformed nested tags like '[surprised, [happy]' -> '[surprised] [happy]'.
+    2. Auto-heals missing opening '[' outside existing brackets (e.g., 'confident]' -> '[confident]').
+    3. Splits comma-separated emotion pairs like '[surprised, happy]' -> '[surprised] [happy]'.
     """
     if not text:
         return text
-    return re.sub(r'(^|[\s:])([a-zA-Z_]+)\]', r'\1[\2]', text)
+
+    healed = text
+    prev = None
+    while prev != healed:
+        prev = healed
+        healed = re.sub(r'\[([^\[\]]+?)\s*,\s*\[([^\[\]]+?)\]', r'[\1] [\2]', healed)
+
+    healed = re.sub(
+        r'(\[[^\]]*\])|(^|[\s:])([a-zA-Z_]+(?:\s*,\s*[a-zA-Z_]+)*)\]',
+        _heal_outside_brackets,
+        healed,
+    )
+    healed = re.sub(r'\[([^\[\]]+)\]', _split_comma_bracket_tags, healed)
+    healed = re.sub(r'\]\s*\[', '] [', healed)
+    return healed
 
 _NARRATOR_PREFIX_RE = re.compile(r"^(?:NARRATOR|NARRATION|VOICEOVER)\s*[:\-]\s*(.*)$", re.IGNORECASE)
 _NARRATOR_TAG_RE = re.compile(r"\[(?:narration|narrator|voiceover)\]", re.IGNORECASE)
